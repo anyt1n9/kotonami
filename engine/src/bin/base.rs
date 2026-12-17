@@ -1,9 +1,11 @@
 //! 一般の文章から、基礎の記録（多くの人の書き方）を作る。
 //!
-//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4] 文章 …
+//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4] 文章 … [--tri 文章 …]
 //! 文章は、1 行 1 段落のテキストか、Wiki-40B の TFRecord（名前に .tfrecord を含むもの。scripts/build_base.sh が取ってくる）。
 //! あなたの記録と同じ数え方で数え（読みごとの表記・直前の語ごとの表記・辞書にない名詞）、助詞のあとの語は
 //! その前の内容語・助詞との組でも数える。min 回より少ないものは捨てる（基礎の記録を小さくする）。
+//! --tri のあとの文章（青空文庫のように、表記が今と違う文章）は、助詞の前の内容語との組だけに数える
+//! （「傘を」のあとの「さす」のような語の選び方は今と同じでも、読みごとの表記（坐る・積った）は古いため）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -109,26 +111,10 @@ fn wiki40b(path: &Path, out: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let (mut out, mut min, mut threads, mut files) = (None, 5u32, 4usize, Vec::new());
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--out" => out = Some(PathBuf::from(it.next().context("--out のあとにファイルがありません")?)),
-            "--min" => min = it.next().context("--min のあとに数がありません")?.parse()?,
-            "--threads" => threads = it.next().context("--threads のあとに数がありません")?.parse::<usize>()?.max(1),
-            s if s.starts_with("--") => bail!("知らない引数です：{s}"),
-            _ => files.push(PathBuf::from(a)),
-        }
-    }
-    let out = out.context("--out が要ります")?;
-    if files.is_empty() {
-        bail!("文章のファイルを渡してください");
-    }
-    let data = data_dir();
-    let sysdict = SystemDictionary::open(&mozc_dir(&data))?;
+/// 文章のファイルを読んで、1 行 1 段落にしてつなげる。
+fn read_texts(files: &[PathBuf]) -> Result<String> {
     let mut text = String::new();
-    for p in &files {
+    for p in files {
         if p.to_string_lossy().contains(".tfrecord") {
             wiki40b(p, &mut text)?;
         } else {
@@ -136,18 +122,53 @@ fn main() -> Result<()> {
             text.push('\n');
         }
     }
-    let lines: Vec<&str> = splitlines(&text).into_iter().filter(|l| !l.trim().is_empty()).collect();
-    eprintln!("段落 {}・{} 字", lines.len(), lines.iter().map(|l| l.chars().count()).sum::<usize>());
-    // 字数がほぼ同じになるように、続いた段落のまとまりに分ける（分け方が同じなら、結果の並びも同じ）
-    let total: usize = lines.iter().map(|l| l.len()).sum();
-    let mut chunks: Vec<Vec<&str>> = vec![Vec::new()];
+    Ok(text)
+}
+
+/// 空でない段落を（段落, 組だけに数えるか）にする。
+fn paras(text: &str, only: bool) -> Vec<(&str, bool)> {
+    splitlines(text).into_iter().filter(|l| !l.trim().is_empty()).map(|l| (l, only)).collect()
+}
+
+fn main() -> Result<()> {
+    let (mut out, mut min, mut threads, mut files, mut tri_files) = (None, 5u32, 4usize, Vec::new(), Vec::new());
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => out = Some(PathBuf::from(it.next().context("--out のあとにファイルがありません")?)),
+            "--min" => min = it.next().context("--min のあとに数がありません")?.parse()?,
+            "--threads" => threads = it.next().context("--threads のあとに数がありません")?.parse::<usize>()?.max(1),
+            "--tri" => tri_files.push(PathBuf::from(it.next().context("--tri のあとにファイルがありません")?)),
+            s if s.starts_with("--") => bail!("知らない引数です：{s}"),
+            _ => files.push(PathBuf::from(a)),
+        }
+    }
+    let out = out.context("--out が要ります")?;
+    if files.is_empty() && tri_files.is_empty() {
+        bail!("文章のファイルを渡してください");
+    }
+    let data = data_dir();
+    let sysdict = SystemDictionary::open(&mozc_dir(&data))?;
+    let (text, tri_text) = (read_texts(&files)?, read_texts(&tri_files)?);
+    let lines: Vec<(&str, bool)> = paras(&text, false).into_iter().chain(paras(&tri_text, true)).collect();
+    for (only, name) in [(false, "段落"), (true, "組だけに数える段落")] {
+        let ls: Vec<&str> = lines.iter().filter(|x| x.1 == only).map(|x| x.0).collect();
+        if !ls.is_empty() {
+            eprintln!("{name} {}・{} 字", ls.len(), ls.iter().map(|l| l.chars().count()).sum::<usize>());
+        }
+    }
+    // 手間がほぼ同じになるように、続いた段落のまとまりに分ける（組だけに数える段落は、長い単位に分けないので半分と見る）。
+    // まとまりを順に足し合わせるので、分け方によらず結果は同じ
+    let cost = |(l, only): &(&str, bool)| if *only { l.len() / 2 } else { l.len() };
+    let total: usize = lines.iter().map(cost).sum();
+    let mut chunks: Vec<Vec<(&str, bool)>> = vec![Vec::new()];
     let mut acc = 0usize;
     for l in &lines {
         if acc >= total.div_ceil(threads) * chunks.len() {
             chunks.push(Vec::new());
         }
-        acc += l.len();
-        chunks.last_mut().unwrap().push(l);
+        acc += cost(l);
+        chunks.last_mut().unwrap().push(*l);
     }
     let dic = sudachi_dic(&data);
     let models: Vec<(UserModel, TriCounts)> = std::thread::scope(|s| {
@@ -158,11 +179,13 @@ fn main() -> Result<()> {
                 s.spawn(move || -> Result<(UserModel, TriCounts)> {
                     let mut analyzer = Analyzer::open(dic)?;
                     let (mut m, mut tri) = (UserModel::new(), TriCounts::new());
-                    for line in chunk {
+                    for &(line, only) in chunk {
                         for sent in sentences(line) {
                             let a = analyzer.tokens(&sent, Unit::A);
-                            let c = analyzer.tokens(&sent, Unit::C);
-                            m.learn_tokens(&a, &c, sysdict);
+                            if !only {
+                                let c = analyzer.tokens(&sent, Unit::C);
+                                m.learn_tokens(&a, &c, sysdict);
+                            }
                             tri.count(&a);
                         }
                     }
@@ -174,6 +197,7 @@ fn main() -> Result<()> {
     })?;
     drop(lines);
     drop(text);
+    drop(tri_text);
     let mut models = models.into_iter();
     let (mut base, mut tri) = models.next().unwrap_or_default();
     for (m, t) in models {

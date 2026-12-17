@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # 基礎の記録（一般の文章から学んだ、多くの人の書き方）を data/base/base.tsv に作る。
-#   元の文章 : Wiki-40B の日本語（版 1.3.0）の学習用 16 分割のうち最初の 4 つ（約 1.7 億字）。
-#              Google が TensorFlow Datasets のために公開しているファイルを、版と sha256 を決めて取る。
-#   ライセンス : CC BY-SA 3.0（元は Wikipedia の記事。作った base.tsv も、人に渡すならこのライセンスで、
-#              出典を書いて渡す。リポジトリには入れない。data/base/LICENSE-wiki40b と SOURCE.txt を消さずに残す）
-#   かかるもの : 取ってくる 約 540MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 5 分・メモリ 約 7GB（4 並列）。
-#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 54MB。
-# 先に scripts/fetch_data.sh で辞書を取っておくこと。
+#   元の文章 : (1) Wiki-40B の日本語（版 1.3.0）の学習用 16 分割のうち最初の 4 つ（約 1.7 億字）。
+#                  Google が TensorFlow Datasets のために公開しているファイルを、版と sha256 を決めて取る。
+#              (2) 青空文庫の、著作権の切れた新字新仮名の作品（約 1 万作品・約 1.7 億字）。表記が古いので、
+#                  助詞の前の内容語との組（「傘を」のあとの「さす」）だけに数える。本文は、青空文庫がまとめて取るときに
+#                  勧める GitHub の写しのテキスト版（aozorahack/aozorabunko_text）を版を決めて取る。どの作品を使うかは、
+#                  青空文庫の書架情報（作家別作品一覧拡充版、CC BY 4.0）の著作権フラグで決める（scripts/aozora.py）。
+#   ライセンス : Wiki-40B は CC BY-SA 3.0（元は Wikipedia の記事。作った base.tsv も、人に渡すならこのライセンスで、
+#              出典を書いて渡す。リポジトリには入れない）。青空文庫の著作権の切れた作品は自由に使える（青空文庫収録ファイルの
+#              取り扱い規準）。data/base/LICENSE-wiki40b・SOURCE.txt・AOZORA-WORKS.tsv（使った作品と底本・入力者・校正者）を消さずに残す。
+#   かかるもの : 取ってくる 約 540MB と 約 900MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 8 分・メモリ 約 8GB（4 並列）。
+#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 70MB。
+# 先に scripts/fetch_data.sh で辞書を取っておくこと。git・curl・unzip・python3 を使う。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$repo/data/base"
@@ -14,8 +19,11 @@ src="$out/src"
 threads="${THREADS:-4}"
 min=5
 # 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
-version="kotonami-base 2: wiki40b-ja-1.3.0 train 0-3 min $min"
+aozora=0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65
+version="kotonami-base 2: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) min $min"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
+aozora_git=https://github.com/aozorahack/aozorabunko_text
+aozora_csv=https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip
 
 if [ "$(cat "$out/VERSION" 2>/dev/null)" = "$version" ] && [ -s "$out/base.tsv" ]; then
   echo "done: $out/base.tsv ($version。作り直すときは data/base/VERSION を消す)"
@@ -40,9 +48,22 @@ cf7ac21ce559c06548b0bee57f5864149a3b334953e81cccfaa46cc0fae999ed  wiki40b-train.
 d231de210292142b9ffcd3d52b3399a491f1dd1868c05905f5d36e267c614076  wiki40b-train.tfrecord-00003-of-00016
 EOF
 
+# 青空文庫：テキストの写し（版を決めて、その版だけを取る）と書架情報（いまの版を 1 回だけ取る）
+if [ "$(git -C aozorabunko_text rev-parse HEAD 2>/dev/null)" != "$aozora" ]; then
+  rm -rf aozorabunko_text
+  git init -q aozorabunko_text
+  git -C aozorabunko_text fetch -q --depth 1 "$aozora_git" "$aozora"
+  git -C aozorabunko_text checkout -q FETCH_HEAD
+fi
+curl -fsSL -o list.zip "$aozora_csv"
+csv_sha="$(sha256sum list.zip | cut -d' ' -f1)"
+unzip -o -q list.zip list_person_all_extended_utf8.csv
+python3 -I "$repo/scripts/aozora.py" list_person_all_extended_utf8.csv aozorabunko_text aozora.txt "$out/AOZORA-WORKS.tsv"
+works=$(($(wc -l < "$out/AOZORA-WORKS.tsv") - 1))
+
 cd "$repo"
 cargo run --release --quiet --bin kotonami-base -- --out "$out/base.tsv" --min "$min" --threads "$threads" \
-  "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016
+  "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016 --tri "$src/aozora.txt"
 cp "$src/LICENSE" "$out/LICENSE-wiki40b"
 cat > "$out/SOURCE.txt" <<EOF
 base.tsv は、次の文章から kotonami の scripts/build_base.sh で作った、読みと表記の回数の表です。
@@ -50,9 +71,17 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   Mandy Guo, Zihang Dai, Denny Vrandecic, Rami Al-Rfou. "Wiki-40B: Multilingual Language Model Dataset". LREC 2020.
   取得元：$url/
   元の文章は Wikipedia の記事（著作者は Wikipedia の執筆者）。ライセンスは CC BY-SA 3.0（LICENSE-wiki40b）。
-変更：文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・辞書にない名詞を数え、
-$min 回より少ないものを捨てた。
-人に渡すときは、このファイルと LICENSE-wiki40b を一緒に渡し、CC BY-SA 3.0 で渡してください。
+  青空文庫（https://www.aozora.gr.jp/）の、著作権の切れた作品のうち新字新仮名のもの $works 作品
+  テキストは $aozora_git の $aozora から取った。
+  青空文庫の作品は、入力・校正にあたったボランティアの皆さんの手で作られた。作品ごとの作品名・著者・底本・
+  入力者・校正者・図書カードは AOZORA-WORKS.tsv にある。
+  どの作品を使うかと AOZORA-WORKS.tsv の中身は、青空文庫の書架情報「作家別作品一覧拡充版」（$aozora_csv、
+  $(date -u +%Y-%m-%d) に取ったもの、sha256 $csv_sha）による。書架情報のライセンスは CC BY 4.0（青空文庫）。
+  AOZORA-WORKS.tsv は、その欄の一部を抜き出したもの。
+変更：Wiki-40B は、文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・
+辞書にない名詞を数えた。青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
+助詞の前の内容語ごとの表記だけを数えた。合わせて $min 回より少ないものを捨てた。
+人に渡すときは、このファイルと LICENSE-wiki40b・AOZORA-WORKS.tsv を一緒に渡し、CC BY-SA 3.0 で渡してください。
 EOF
 echo "$version" > "$out/VERSION"
 if [ "${KEEP_SOURCE:-0}" != 1 ]; then rm -rf "$src"; fi

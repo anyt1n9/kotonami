@@ -18,13 +18,14 @@
 | `engine/src/bin/` | `kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
 | `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
-| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
+| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
+| `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
 
 ## 動かし方（Rust 版）
 
 ```bash
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
-scripts/build_base.sh                 # 基礎の記録を作る（なくても動く。約 540MB を取ってきて約 5 分・メモリ約 7GB。作ったら元の文章は消す）
+scripts/build_base.sh                 # 基礎の記録を作る（なくても動く。約 1.4GB を取ってきて約 8 分・メモリ約 8GB。作ったら元の文章は消す）
 cargo build --release
 ./target/release/kotonami-demo
 ./target/release/kotonami-eval --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
@@ -83,8 +84,8 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 変換の結果（試験 484 句・調整用 786 句 × 4 条件） | すべて同じ |
 | 変換の候補（上位 5 つ・上がった理由・点数）と予測変換（573 句） | 点数の最後の桁まで同じ |
 | 強さの調整（tune） | 同じ |
-| 基礎の記録つきの変換の結果（調整用 849 句・試験 573 句 × 4 条件、一般の文章 8,955 句。助詞の前の語との組を足したあとも） | すべて同じ |
-| 基礎の記録つきの候補・理由・点数と予測変換（調整用 849 句。学習ありとなしの両方） | 点数の最後の桁まで同じ |
+| 基礎の記録つきの変換の結果（調整用 849 句・試験 573 句 × 4 条件、一般の文章 8,955 句。助詞の前の語との組を足したあとも。青空文庫を足したあとも、調整用と説明文 3,455 句） | すべて同じ |
+| 基礎の記録つきの候補・理由・点数と予測変換（調整用 849 句。学習ありとなしの両方。青空文庫を足したあとも） | 点数の最後の桁まで同じ |
 
 同じになるように合わせた所：
 
@@ -100,7 +101,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 辞書を読んで見本を動かす | 0.8 秒・最大 183MB | 1.7 秒・最大 653MB（2 回目から。初回は写しを作る） |
 | 1 句の変換 | 0.1〜0.3 ミリ秒 | 1〜3 ミリ秒 |
 | 強さの調整（26 通り） | 24 秒 | 72 秒 |
-| 基礎の記録を読む（54MB） | +1.2 秒・+137MB（見本全体で 2.0 秒・最大 321MB） | +6.1 秒・+538MB（見本全体で 8.4 秒・最大 1,191MB） |
+| 基礎の記録を読む（70MB） | +1.4 秒・+188MB（見本全体で 2.3 秒・最大 373MB） | +8.6 秒・+725MB（見本全体で 10.4 秒・最大 1,378MB） |
 
 ## ライセンス
 
@@ -108,7 +109,9 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 |---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト（`scripts/fetch_data.sh` で取ってくる。リポジトリには入れない） | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン）。全文は取ってきた `data/mozc/LICENSE`・`README.txt` |
 | SudachiDict core（同じく取ってくる） | Apache-2.0。全文は `data/sudachi/LICENSE-2.0.txt` |
-| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b` を添えて CC BY-SA 3.0 で |
+| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b`・使った青空文庫の作品の一覧 `AOZORA-WORKS.tsv` を添えて CC BY-SA 3.0 で |
+| 青空文庫の、著作権の切れた新字新仮名の作品（基礎の記録の、助詞の前の語との組を作る元。GitHub の写しのテキスト版 `aozorahack/aozorabunko_text` を版を決めて取ってきて、作ったら消す） | 著作権の切れた作品は自由に使える（[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)）。作品と、かかわった人がみな著作権フラグ「なし」のものだけを使う。使った作品の作品名・著者・底本・入力者・校正者を `data/base/AOZORA-WORKS.tsv` に残す |
+| 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 
