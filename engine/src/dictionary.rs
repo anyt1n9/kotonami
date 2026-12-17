@@ -1,0 +1,199 @@
+//! システム辞書：Mozc のオープンソース版の辞書（約 128 万語）と、品詞どうしのつながりのコスト。
+//!
+//! 辞書の 1 行は「読み \t 左 ID \t 右 ID \t コスト \t 表記」。コストは小さいほど出やすい。
+//! つながりのコストは conn(左の語の右 ID, 右の語の左 ID)（Mozc の gen_connection_data.py と同じ並び）。
+//! ライセンス：Mozc は BSD-3-Clause、辞書は IPAdic と沖縄辞書（data/mozc/README.txt）。
+//!
+//! 文字はすべて 1 本の文字列（pool）にまとめ、語は位置と長さで持つ（1 語 12 バイト）。
+//! 読みは並べて二分探索で引く（予測変換の「この読みで始まる語」もそのまま探せる）。
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Context as _, Result};
+
+use crate::analyze::{ipadic_class, Cls};
+
+/// 辞書の 1 語。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry<'a> {
+    pub surface: &'a str,
+    pub lid: u16,
+    pub rid: u16,
+    pub cost: i32,
+}
+
+#[derive(Clone, Copy)]
+struct EntryRec {
+    off: u32,
+    len: u16,
+    lid: u16,
+    rid: u16,
+    cost: i16,
+}
+
+#[derive(Clone, Copy)]
+struct ReadingRec {
+    off: u32,
+    len: u16,
+    first: u32,
+    count: u32,
+}
+
+pub struct SystemDictionary {
+    pool: String,
+    readings: Vec<ReadingRec>,
+    entries: Vec<EntryRec>,
+    conn: Vec<i16>,
+    n_ids: usize,
+    /// 品詞の名前（id.def。番号の順）
+    pub pos_names: Vec<String>,
+    /// 品詞の大分類（名詞・動詞・助詞…）
+    pub major: Vec<String>,
+    /// 学習の回数を分ける粗い分類
+    pub cls: Vec<Cls>,
+    /// 「名詞,一般」の ID（辞書にない語に使う）
+    pub noun_id: u16,
+    /// 網（ラティス）で 1 語として見る読みの長さの上限
+    pub max_key_len: usize,
+}
+
+impl SystemDictionary {
+    /// data/mozc の中身を読む（dictionary00〜09.txt・connection_single_column.txt・id.def）。
+    pub fn open(data_dir: &Path) -> Result<SystemDictionary> {
+        let read = |name: &str| -> Result<String> {
+            let p = data_dir.join(name);
+            fs::read_to_string(&p).with_context(|| {
+                format!("{} を読めません（scripts/fetch_data.sh で辞書を取ってきてください）", p.display())
+            })
+        };
+
+        // 品詞の名前
+        let id_def = read("id.def")?;
+        let pos_names: Vec<String> =
+            id_def.lines().map(|l| l.split_once(' ').map_or("", |x| x.1).to_string()).collect();
+        let n_ids = pos_names.len();
+
+        // 語。ファイルの順に読み、読みごとにコストの小さい順（同じなら読んだ順）に並べる
+        let mut raw = Vec::with_capacity(10);
+        for i in 0..10 {
+            raw.push(read(&format!("dictionary{i:02}.txt"))?);
+        }
+        struct Line<'a> {
+            r: &'a str,
+            s: &'a str,
+            lid: u16,
+            rid: u16,
+            cost: i16,
+        }
+        let mut lines: Vec<Line> = Vec::with_capacity(1_300_000);
+        for text in &raw {
+            for line in text.split_terminator('\n') {
+                let mut f = line.split('\t');
+                let (Some(r), Some(lid), Some(rid), Some(cost), Some(s)) =
+                    (f.next(), f.next(), f.next(), f.next(), f.next())
+                else {
+                    bail!("辞書の行の形が違います：{line}");
+                };
+                lines.push(Line { r, s, lid: lid.parse()?, rid: rid.parse()?, cost: cost.parse()? });
+            }
+        }
+        lines.sort_by(|a, b| a.r.cmp(b.r).then(a.cost.cmp(&b.cost))); // 安定な並べ替え
+
+        let mut pool = String::with_capacity(32 << 20);
+        let mut readings: Vec<ReadingRec> = Vec::with_capacity(760_000);
+        let mut entries: Vec<EntryRec> = Vec::with_capacity(lines.len());
+        for (i, l) in lines.iter().enumerate() {
+            if i == 0 || lines[i - 1].r != l.r {
+                readings.push(ReadingRec { off: pool.len() as u32, len: l.r.len() as u16, first: i as u32, count: 0 });
+                pool.push_str(l.r);
+            }
+            readings.last_mut().unwrap().count += 1;
+            entries.push(EntryRec {
+                off: pool.len() as u32,
+                len: l.s.len() as u16,
+                lid: l.lid,
+                rid: l.rid,
+                cost: l.cost,
+            });
+            pool.push_str(l.s);
+        }
+        drop(lines);
+        drop(raw);
+
+        // つながりのコスト：1 行目が ID の数、そのあと conn(右 ID, 左 ID) が 1 行に 1 つ
+        let text = read("connection_single_column.txt")?;
+        let mut it = text.split_ascii_whitespace();
+        let n: usize = it.next().context("つながりのコストが空です")?.parse()?;
+        if n != n_ids {
+            bail!("つながりのコストの大きさ（{n}）が品詞の数（{n_ids}）と合いません");
+        }
+        let mut conn = Vec::with_capacity(n * n);
+        for v in it {
+            conn.push(v.parse::<i16>()?);
+        }
+        if conn.len() != n * n {
+            bail!("つながりのコストの数が合いません（{} / {}）", conn.len(), n * n);
+        }
+        conn[0] = 0; // 文頭と文末をつなぐコスト
+
+        let noun_id =
+            pos_names.iter().position(|p| p == "名詞,一般,*,*,*,*,*").context("id.def に「名詞,一般」がありません")?
+                as u16;
+        let major = pos_names.iter().map(|p| p.split(',').next().unwrap_or("").to_string()).collect();
+        let cls = pos_names.iter().map(|p| ipadic_class(p)).collect();
+
+        Ok(SystemDictionary { pool, readings, entries, conn, n_ids, pos_names, major, cls, noun_id, max_key_len: 24 })
+    }
+
+    fn reading_str(&self, r: &ReadingRec) -> &str {
+        &self.pool[r.off as usize..r.off as usize + r.len as usize]
+    }
+
+    fn find(&self, reading: &str) -> Option<&ReadingRec> {
+        self.readings.binary_search_by(|r| self.reading_str(r).cmp(reading)).ok().map(|i| &self.readings[i])
+    }
+
+    /// 読みの語を、コストの小さい順に返す。
+    pub fn lookup(&self, reading: &str) -> impl ExactSizeIterator<Item = Entry<'_>> + '_ {
+        let range = match self.find(reading) {
+            Some(r) => r.first as usize..(r.first + r.count) as usize,
+            None => 0..0,
+        };
+        self.entries[range].iter().map(move |e| Entry {
+            surface: &self.pool[e.off as usize..e.off as usize + e.len as usize],
+            lid: e.lid,
+            rid: e.rid,
+            cost: e.cost as i32,
+        })
+    }
+
+    pub fn has(&self, reading: &str, surface: &str) -> bool {
+        self.lookup(reading).any(|e| e.surface == surface)
+    }
+
+    /// つながりのコスト（左の語の右 ID、右の語の左 ID）。
+    #[inline]
+    pub fn conn(&self, rid: u16, lid: u16) -> i32 {
+        self.conn[rid as usize * self.n_ids + lid as usize] as i32
+    }
+
+    /// prefix で始まる読みを返す（予測変換用）。長さは prefix より max_extra 文字長いものまで。
+    pub fn readings_with_prefix<'a>(&'a self, prefix: &'a str, max_extra: usize) -> impl Iterator<Item = &'a str> + 'a {
+        let start = self.readings.partition_point(|r| self.reading_str(r) < prefix);
+        let limit = prefix.chars().count() + max_extra;
+        self.readings[start..]
+            .iter()
+            .map(move |r| self.reading_str(r))
+            .take_while(move |r| r.starts_with(prefix))
+            .filter(move |r| r.chars().count() <= limit)
+    }
+
+    pub fn n_readings(&self) -> usize {
+        self.readings.len()
+    }
+
+    pub fn n_entries(&self) -> usize {
+        self.entries.len()
+    }
+}

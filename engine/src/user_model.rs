@@ -1,0 +1,382 @@
+//! あなたの書き方を覚えるモデル。中身はすべて PC の中だけに置く。
+//!
+//! 覚えるもの
+//! - uni   : 読みごとに、どの表記を選んだか（例：しよう → 仕様 12 回・使用 30 回）。品詞の粗い分類ごとに分ける
+//!   （キーは (表記, 分類)。助詞の「て」を何度打っても、名詞の「手」には効かないように）
+//! - bi    : 直前の語のあとで、その読みにどの表記を選んだか（例：「の」のあとの しよう）
+//! - cooc  : 同じ段落に一緒に出た語の芯（話題の手がかり。例：熱帯魚 と 観賞）
+//! - words : システム辞書にない語（固有名詞・専門用語）。自動で自分の辞書に足す
+//!
+//! 並びは覚えた順のまま持つ（IndexMap）。候補を足す順・同点のときの順が、実行ごとに変わらないように。
+//! 保存の形（JSON）は Python の試作（ime/user_model.py）と同じなので、どちらで覚えたものも読める。
+
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+use indexmap::{Equivalent, IndexMap};
+use serde::{Deserialize, Serialize};
+
+use crate::analyze::{Analyzer, Cls, Token, Unit};
+use crate::dictionary::SystemDictionary;
+use crate::text::{is_digit, sentences, splitlines, word_key};
+
+/// 文の頭・記号のあと（直前の語の印）。
+pub const BOS: &str = "<BOS>";
+/// 数字のあと（直前の語の印）。
+pub const NUM: &str = "<NUM>";
+
+/// (表記, 品詞の分類)。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SurfCls(pub String, pub Cls);
+
+/// SurfCls を文字列を作らずに引くための鍵。
+#[derive(Hash)]
+pub struct SurfClsRef<'a>(pub &'a str, pub Cls);
+
+impl Equivalent<SurfCls> for SurfClsRef<'_> {
+    fn equivalent(&self, key: &SurfCls) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
+
+/// (直前の語, 読み)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair(pub String, pub String);
+
+impl Hash for Pair {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.as_str().hash(h);
+        self.1.as_str().hash(h);
+    }
+}
+
+/// Pair を文字列を作らずに引くための鍵。
+pub struct PairRef<'a>(pub &'a str, pub &'a str);
+
+impl Hash for PairRef<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h);
+        self.1.hash(h);
+    }
+}
+
+impl Equivalent<Pair> for PairRef<'_> {
+    fn equivalent(&self, key: &Pair) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
+
+pub type Counts = IndexMap<SurfCls, u32>;
+
+pub fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| is_digit(c) || matches!(c, ',' | '.' | '，' | '．'))
+}
+
+/// カーソルの直前の文字から、直前の語の印を決める（数字なら <NUM>、それ以外は <BOS>）。
+pub fn prev_marker(text_before: &str) -> &'static str {
+    let t = text_before.trim_end_matches([' ', '\u{3000}']);
+    match t.chars().last() {
+        Some(c) if is_digit(c) => NUM,
+        _ => BOS,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UserModel {
+    pub uni: IndexMap<String, Counts>,
+    pub bi: IndexMap<Pair, Counts>,
+    pub key_count: IndexMap<String, u32>,
+    pub cooc: IndexMap<String, IndexMap<String, u32>>,
+    pub n_units: u32,
+    pub words: IndexMap<String, IndexMap<String, u32>>,
+}
+
+/// 覚えた量（evaluate で表示する）。
+#[derive(Debug, Serialize)]
+pub struct Stats {
+    #[serde(rename = "読みの数")]
+    pub readings: usize,
+    #[serde(rename = "覚えた語の延べ数")]
+    pub tokens: u64,
+    #[serde(rename = "直前の語との組")]
+    pub pairs: usize,
+    #[serde(rename = "話題の語")]
+    pub keys: usize,
+    #[serde(rename = "自分の辞書に足した語")]
+    pub words: usize,
+}
+
+fn bump(c: &mut Counts, surface: &str, cls: Cls) {
+    match c.get_mut(&SurfClsRef(surface, cls)) {
+        Some(n) => *n += 1,
+        None => {
+            c.insert(SurfCls(surface.to_string(), cls), 1);
+        }
+    }
+}
+
+fn bump_str(c: &mut IndexMap<String, u32>, k: &str) {
+    match c.get_mut(k) {
+        Some(n) => *n += 1,
+        None => {
+            c.insert(k.to_string(), 1);
+        }
+    }
+}
+
+fn entry<'a, V: Default>(m: &'a mut IndexMap<String, V>, k: &str) -> &'a mut V {
+    if !m.contains_key(k) {
+        m.insert(k.to_string(), V::default());
+    }
+    m.get_mut(k).unwrap()
+}
+
+/// 重なりを除いて、出てきた順に並べる。
+fn dedup_ordered(keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = indexmap::IndexSet::new();
+    for k in keys {
+        seen.insert(k);
+    }
+    seen.into_iter().collect()
+}
+
+impl UserModel {
+    pub const MAX_KEYS_PER_UNIT: usize = 60;
+
+    pub fn new() -> UserModel {
+        UserModel::default()
+    }
+
+    // ---- 学ぶ ---------------------------------------------------------
+
+    /// 1 文ぶんの語の並びから覚える。話題の手がかり（語の芯）を返す。
+    pub fn learn_tokens(&mut self, toks_a: &[Token], toks_c: &[Token], sysdict: &SystemDictionary) -> Vec<String> {
+        let mut prev = BOS.to_string(); // 文の頭・記号のあとは <BOS>、数字のあとは <NUM> を直前の語として覚える
+        for t in toks_a {
+            let Some(r) = &t.reading else {
+                prev = if is_number(&t.surface) { NUM } else { BOS }.to_string();
+                continue;
+            };
+            bump(entry(&mut self.uni, r), &t.surface, t.cls);
+            let pair = PairRef(&prev, r);
+            match self.bi.get_mut(&pair) {
+                Some(c) => bump(c, &t.surface, t.cls),
+                None => {
+                    let mut c = Counts::new();
+                    bump(&mut c, &t.surface, t.cls);
+                    self.bi.insert(Pair(prev.clone(), r.clone()), c);
+                }
+            }
+            prev = t.surface.clone();
+        }
+        let a_set: std::collections::HashSet<(Option<&str>, &str)> =
+            toks_a.iter().map(|t| (t.reading.as_deref(), t.surface.as_str())).collect();
+        for t in toks_c {
+            // 長い単位（使用量・利用規約など）
+            if let Some(r) = &t.reading {
+                if !a_set.contains(&(Some(r.as_str()), t.surface.as_str())) {
+                    bump(entry(&mut self.uni, r), &t.surface, t.cls);
+                }
+            }
+        }
+        for t in toks_a.iter().chain(toks_c) {
+            if let (Some(r), Some(_)) = (&t.reading, &t.key) {
+                if t.pos == "名詞" && r.chars().count() >= 2 && !sysdict.has(r, &t.surface) {
+                    bump_str(entry(&mut self.words, r), &t.surface);
+                }
+            }
+        }
+        // 話題の手がかり（語の芯）を、出てきた順に重なりなく返す
+        dedup_ordered(toks_a.iter().chain(toks_c).filter(|t| t.content).filter_map(|t| t.key.clone()))
+    }
+
+    pub fn learn_keys(&mut self, keys: Vec<String>) {
+        let mut keys = dedup_ordered(keys);
+        keys.truncate(Self::MAX_KEYS_PER_UNIT); // 段落の前から MAX_KEYS_PER_UNIT 語まで
+        if keys.is_empty() {
+            return;
+        }
+        self.n_units += 1;
+        for a in &keys {
+            bump_str(&mut self.key_count, a);
+            let ca = entry(&mut self.cooc, a);
+            for b in &keys {
+                if a != b {
+                    bump_str(ca, b);
+                }
+            }
+        }
+    }
+
+    /// 自分の文章を読ませて覚える。段落（行）ごとに話題をまとめる。
+    pub fn learn_text(&mut self, text: &str, analyzer: &mut Analyzer, sysdict: &SystemDictionary) {
+        for line in splitlines(text) {
+            let mut keys = Vec::new();
+            for sent in sentences(line) {
+                let a = analyzer.tokens(&sent, Unit::A);
+                let c = analyzer.tokens(&sent, Unit::C);
+                keys.extend(self.learn_tokens(&a, &c, sysdict));
+            }
+            self.learn_keys(keys);
+        }
+    }
+
+    // ---- 使う ---------------------------------------------------------
+
+    /// 自分の辞書に足した語（読み → 表記ごとの回数）。
+    pub fn user_words(&self, reading: &str) -> Option<&IndexMap<String, u32>> {
+        self.words.get(reading)
+    }
+
+    /// 読みごとに選んだ表記の回数（品詞の分類をまとめて）。
+    pub fn surfaces(&self, reading: &str) -> IndexMap<&str, u32> {
+        let mut c = IndexMap::new();
+        if let Some(u) = self.uni.get(reading) {
+            for (k, n) in u {
+                *c.entry(k.0.as_str()).or_insert(0) += *n;
+            }
+        }
+        c
+    }
+
+    // ---- 消す（本人がいつでも消せるように） ---------------------------
+
+    /// 表記を忘れる。消した回数を返す。
+    pub fn forget(&mut self, surface: &str) -> u64 {
+        let mut n = 0u64;
+        for c in self.words.values_mut() {
+            if let Some(v) = c.shift_remove(surface) {
+                n += v as u64;
+            }
+        }
+        for c in self.uni.values_mut() {
+            c.retain(|k, v| {
+                if k.0 == surface {
+                    n += *v as u64;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.bi.retain(|k, _| k.0 != surface); // その語のあとの記録は丸ごと
+        for c in self.bi.values_mut() {
+            c.retain(|k, v| {
+                if k.0 == surface {
+                    n += *v as u64;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(key) = word_key(surface) {
+            // 話題の記録（一緒に出た語）からも消す
+            if self.key_count.shift_remove(key).is_some() {
+                if let Some(others) = self.cooc.shift_remove(key) {
+                    for other in others.keys() {
+                        if let Some(c) = self.cooc.get_mut(other) {
+                            c.shift_remove(key);
+                        }
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    // ---- 保存 ---------------------------------------------------------
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            readings: self.uni.len(),
+            tokens: self.uni.values().flat_map(|c| c.values()).map(|&n| n as u64).sum(),
+            pairs: self.bi.len(),
+            keys: self.key_count.len(),
+            words: self.words.values().map(|c| c.len()).sum(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let enc = |c: &Counts| -> IndexMap<String, u32> {
+            c.iter().map(|(k, &n)| (format!("{}\t{}", k.0, k.1.as_str()), n)).collect()
+        };
+        let data = Saved {
+            uni: self.uni.iter().map(|(r, c)| (r.clone(), enc(c))).collect(),
+            words: self.words.clone(),
+            bi: self.bi.iter().map(|(k, c)| (k.0.clone(), k.1.clone(), enc(c))).collect(),
+            key_count: self.key_count.clone(),
+            cooc: self.cooc.clone(),
+            n_units: self.n_units,
+        };
+        fs::write(path, serde_json::to_vec(&data)?).with_context(|| format!("{} に保存できません", path.display()))
+    }
+
+    pub fn load(path: &Path) -> Result<UserModel> {
+        let bytes = fs::read(path).with_context(|| format!("{} を読めません", path.display()))?;
+        let d: Saved = serde_json::from_slice(&bytes).with_context(|| format!("{} の形が違います", path.display()))?;
+        let dec = |c: IndexMap<String, u32>| -> Result<Counts> {
+            c.into_iter()
+                .map(|(k, n)| {
+                    let (s, cls) = k.split_once('\t').context("表記と分類の区切りがありません")?;
+                    let cls = Cls::parse(cls).with_context(|| format!("知らない品詞の分類です：{cls}"))?;
+                    Ok((SurfCls(s.to_string(), cls), n))
+                })
+                .collect()
+        };
+        let mut m = UserModel::new();
+        for (r, c) in d.uni {
+            m.uni.insert(r, dec(c)?);
+        }
+        for (a, b, c) in d.bi {
+            m.bi.insert(Pair(a, b), dec(c)?);
+        }
+        m.words = d.words;
+        m.key_count = d.key_count;
+        m.cooc = d.cooc;
+        m.n_units = d.n_units;
+        Ok(m)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    uni: IndexMap<String, IndexMap<String, u32>>,
+    words: IndexMap<String, IndexMap<String, u32>>,
+    bi: Vec<(String, String, IndexMap<String, u32>)>,
+    key_count: IndexMap<String, u32>,
+    cooc: IndexMap<String, IndexMap<String, u32>>,
+    n_units: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers() {
+        assert_eq!(prev_marker("価格は 1200"), NUM);
+        assert_eq!(prev_marker("２０２６年"), BOS);
+        assert_eq!(prev_marker("全部で３　"), NUM);
+        assert_eq!(prev_marker(""), BOS);
+        assert!(is_number("1,200.5") && !is_number("") && !is_number("12a"));
+    }
+
+    #[test]
+    fn keys_and_forget() {
+        let mut m = UserModel::new();
+        m.learn_keys(vec!["熱帯魚".into(), "観賞".into(), "熱帯魚".into()]);
+        assert_eq!(m.n_units, 1);
+        assert_eq!(m.cooc["熱帯魚"]["観賞"], 1);
+        bump(entry(&mut m.uni, "かんしょう"), "観賞", Cls::N);
+        bump(entry(&mut m.uni, "かんしょう"), "観賞", Cls::N);
+        m.bi.insert(Pair("観賞".into(), "する".into()), Counts::new());
+        assert_eq!(m.forget("観賞"), 2);
+        assert!(m.uni["かんしょう"].is_empty());
+        assert!(m.bi.is_empty());
+        assert!(!m.key_count.contains_key("観賞"));
+        assert!(!m.cooc["熱帯魚"].contains_key("観賞"));
+    }
+}

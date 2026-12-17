@@ -1,0 +1,625 @@
+//! かな漢字変換のエンジン。2 段階で変換する。
+//!
+//! 1 段目：区切り方を決める
+//!   読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
+//!   （品詞どうし）が最小の道を選ぶ（ビタビ法）。ここではあなたの記録は「辞書にない語」と
+//!   「あなたがひらがなで書く語」を足すことと、よく使う内容語を少し上げることにだけ使う。
+//! 2 段目：区切った語ごとに候補を並べ直す
+//!   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
+//!   あなたの記録で順に更新する。
+//!   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
+//!   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
+//!   - 話題（topic）     : 文脈の語が、あなたの過去の文章でその候補と同じ段落に「偶然より出やすいか」
+//!   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
+//!
+//! Python の試作（ime/engine.py）と同じ計算を同じ順で行うので、結果も同じになる
+//! （予測変換で点が同じ候補の順だけは違うことがある。Python は読みの集合の順が実行ごとに変わる）。
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+use serde::Deserialize;
+
+use crate::analyze::{Analyzer, Cls, Unit};
+use crate::dictionary::SystemDictionary;
+use crate::text::{last_chars, sentences, to_kata, word_key};
+use crate::user_model::{PairRef, SurfClsRef, UserModel};
+
+/// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
+/// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
+fn py_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
+    let mut it = xs.into_iter();
+    let Some(mut f) = it.next() else {
+        return 0.0;
+    };
+    let mut c = 0.0;
+    for x in it {
+        let t = f + x;
+        if f.abs() >= x.abs() {
+            c += (f - t) + x;
+        } else {
+            c += (x - t) + f;
+        }
+        f = t;
+    }
+    if c != 0.0 && c.is_finite() {
+        f += c;
+    }
+    f
+}
+
+/// 既定の値は、自分の技術文書の一部で学習し、残りで確かめて 1 つずつ合わせたもの（tune・DESIGN.md）。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Params {
+    /// コストと確率の換算（コスト = -temp × log 確率）
+    pub temp: f64,
+    /// 個人の頻度：辞書をどれだけ信じるか（大きいほど辞書寄り）
+    pub alpha: f64,
+    /// 直前の語：同上
+    pub beta: f64,
+    /// 話題の強さ（文脈との関連の対数比に掛ける）
+    pub w_topic: f64,
+    /// 話題：記録の少ない候補を中立に寄せる強さ
+    pub mu: f64,
+    /// 文書内の繰り返しの強さ
+    pub w_cache: f64,
+    /// 1 つの読みで網に入れる候補の数（あなたが使った表記は必ず入れる）
+    pub lattice_limit: usize,
+    /// 自分の辞書に足した語のコスト
+    pub user_word_cost: i32,
+    /// 文脈として読む、カーソルの前の文字数
+    pub context_chars: usize,
+    /// 1 段目：よく使う内容語を上げる強さ（× log(1+回数)）
+    pub seg_w: f64,
+    /// 1 段目：上げる幅の上限
+    pub seg_cap: f64,
+    /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
+    pub margin: f64,
+    pub use_user: bool,
+    pub use_context: bool,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            temp: 500.0,
+            alpha: 8.0,
+            beta: 0.5,
+            w_topic: 1.0,
+            mu: 1.0,
+            w_cache: 1500.0,
+            lattice_limit: 60,
+            user_word_cost: 5000,
+            context_chars: 300,
+            seg_w: 300.0,
+            seg_cap: 1500.0,
+            margin: 3000.0,
+            use_user: true,
+            use_context: true,
+        }
+    }
+}
+
+/// カーソルの前の文章から取り出した、話題の手がかり（語の芯 → 近さの重み）。
+#[derive(Clone, Debug, Default)]
+pub struct Context {
+    pub weights: IndexMap<String, f64>,
+}
+
+impl Context {
+    pub fn from_text(text: &str, analyzer: &mut Analyzer, max_chars: usize) -> Context {
+        let text = last_chars(text, max_chars);
+        let n = text.chars().count() as i64;
+        let mut weights: IndexMap<String, f64> = IndexMap::new();
+        let mut pos_byte = 0usize; // 文を探し始める位置
+        let mut pos = 0i64; // その位置までの文字数
+        for sent in sentences(text) {
+            if let Some(i) = text[pos_byte..].find(sent.as_str()) {
+                let start = pos_byte + i;
+                pos += text[pos_byte..start].chars().count() as i64 + sent.chars().count() as i64;
+                pos_byte = start + sent.len();
+            }
+            let mut toks = analyzer.tokens(&sent, Unit::A);
+            toks.extend(analyzer.tokens(&sent, Unit::C));
+            for t in toks {
+                if let (true, Some(k)) = (t.content, t.key) {
+                    let w = 1.0 / (1.0 + (n - pos).max(0) as f64 / 100.0);
+                    let e = weights.entry(k).or_insert(0.0);
+                    *e = e.max(w);
+                }
+            }
+        }
+        Context { weights }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub surface: String,
+    pub score: f64,
+    pub rid: u16,
+    /// 何で上がったか（「頻度」「直前の語」「話題」「繰り返し」）
+    pub why: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub reading: String,
+    pub surface: String,
+    pub candidates: Vec<Candidate>,
+}
+
+/// 網・候補に入れる 1 語。システム辞書の語は辞書の文字をそのまま指す。
+#[derive(Clone, Debug)]
+struct Ent<'a> {
+    surface: Cow<'a, str>,
+    lid: u16,
+    rid: u16,
+    cost: f64,
+}
+
+/// 2 段目で並べ直す候補：表記 → (その位置での辞書のコスト, 右 ID, 品詞の分類)。
+type Scored = IndexMap<String, (f64, u16, Cls)>;
+
+/// 1 回の変換のあいだの、読みごとの候補と話題の計算を覚えておく。
+struct Scorer<'a> {
+    sys: &'a SystemDictionary,
+    p: &'a Params,
+    /// 個人の頻度などに使う記録（use_user が false なら None）
+    user: Option<&'a UserModel>,
+    /// 話題に使う記録（文脈があるときの、変換器の記録）
+    model: Option<&'a UserModel>,
+    ctx: Option<&'a Context>,
+    topic_cache: HashMap<String, f64>,
+    ents_cache: HashMap<String, Rc<Vec<Ent<'a>>>>,
+}
+
+impl<'a> Scorer<'a> {
+    fn new(conv: &'a Converter, ctx: Option<&'a Context>) -> Scorer<'a> {
+        let p = &conv.params;
+        let user = if p.use_user { conv.user } else { None };
+        let ctx = if p.use_context && conv.user.is_some() { ctx } else { None };
+        Scorer {
+            sys: conv.sys,
+            p,
+            user,
+            model: conv.user,
+            ctx,
+            topic_cache: HashMap::new(),
+            ents_cache: HashMap::new(),
+        }
+    }
+
+    fn all_entries(&mut self, r: &str) -> Rc<Vec<Ent<'a>>> {
+        if let Some(e) = self.ents_cache.get(r) {
+            return e.clone();
+        }
+        let sys = self.sys;
+        let mut ents: Vec<Ent<'a>> = sys
+            .lookup(r)
+            .map(|e| Ent { surface: Cow::Borrowed(e.surface), lid: e.lid, rid: e.rid, cost: e.cost as f64 })
+            .collect();
+        if let Some(user) = self.user {
+            let mut have: HashSet<String> = ents.iter().map(|e| e.surface.to_string()).collect();
+            // あなたがこの読みで選んできた表記で、辞書にないもの（ひらがな書きの「すべて」など）。
+            // 品詞は同じ分類の項目に、なければいちばん出やすい語に合わせ、コストは少し高めにする（2 段目で上がる）
+            if !ents.is_empty() {
+                if let Some(u) = user.uni.get(r) {
+                    for k in u.keys() {
+                        if !have.contains(&k.0) {
+                            let e0 = ents.iter().find(|e| sys.cls[e.lid as usize] == k.1).unwrap_or(&ents[0]);
+                            let (lid, rid, cost) = (e0.lid, e0.rid, e0.cost + 1000.0);
+                            ents.push(Ent { surface: Cow::Owned(k.0.clone()), lid, rid, cost });
+                            have.insert(k.0.clone());
+                        }
+                    }
+                }
+            }
+            let nid = sys.noun_id;
+            if let Some(words) = user.user_words(r) {
+                for s in words.keys() {
+                    if !have.contains(s) {
+                        ents.push(Ent {
+                            surface: Cow::Owned(s.clone()),
+                            lid: nid,
+                            rid: nid,
+                            cost: self.p.user_word_cost as f64,
+                        });
+                        have.insert(s.clone());
+                    }
+                }
+            }
+        }
+        let ents = Rc::new(ents);
+        self.ents_cache.insert(r.to_string(), ents.clone());
+        ents
+    }
+
+    fn lattice_entries(&mut self, r: &str) -> Vec<Ent<'a>> {
+        let all = self.all_entries(r);
+        let limit = self.p.lattice_limit;
+        let Some(user) = self.user else {
+            return all.iter().take(limit).cloned().collect();
+        };
+        let mut ents: Vec<Ent<'a>> = if all.len() > limit {
+            let used = user.surfaces(r);
+            let mine = user.user_words(r);
+            all[..limit]
+                .iter()
+                .chain(all[limit..].iter().filter(|e| {
+                    used.contains_key(e.surface.as_ref()) || mine.is_some_and(|m| m.contains_key(e.surface.as_ref()))
+                }))
+                .cloned()
+                .collect()
+        } else {
+            all.as_ref().clone()
+        };
+        // よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき）
+        if let Some(u) = user.uni.get(r) {
+            if !u.is_empty() && r.chars().count() >= 2 && self.p.seg_w != 0.0 {
+                for e in ents.iter_mut() {
+                    let cls = self.sys.cls[e.lid as usize];
+                    let n =
+                        if cls.is_content() { u.get(&SurfClsRef(&e.surface, cls)).copied().unwrap_or(0) } else { 0 };
+                    if n != 0 {
+                        e.cost -= self.p.seg_cap.min(self.p.seg_w * (n as f64).ln_1p());
+                    }
+                }
+            }
+        }
+        ents
+    }
+
+    /// 文脈が key（候補の語の芯）をどれだけ支持するか：近さ × log( P(文脈の語 | key) / P(文脈の語) ) の、正の上位 3 つの平均。
+    ///
+    /// P(w | key) = (同じ段落に出た回数 + mu × P(w)) / (key が出た段落の数 + mu)。
+    /// key の記録が少なければ P(w) に寄る（対数が 0 ＝ 中立）。
+    fn topic(&mut self, key: &str) -> f64 {
+        if let Some(&v) = self.topic_cache.get(key) {
+            return v;
+        }
+        let u = self.model.expect("文脈は記録があるときだけ使う");
+        let ctx = self.ctx.expect("文脈があるときだけ呼ぶ");
+        let n = u.n_units.max(1) as f64;
+        let ks = u.key_count.get(key).copied().unwrap_or(0);
+        let mut vals: Vec<f64> = Vec::new();
+        if ks != 0 {
+            for (ck, &w) in &ctx.weights {
+                let kw = u.key_count.get(ck.as_str()).copied().unwrap_or(0);
+                let c = u.cooc.get(ck.as_str()).and_then(|m| m.get(key)).copied().unwrap_or(0);
+                if ck == key || kw == 0 || c == 0 {
+                    continue;
+                }
+                let pw = kw as f64 / n;
+                let lr = ((c as f64 + self.p.mu * pw) / (ks as f64 + self.p.mu) / pw).ln();
+                if lr > 0.0 {
+                    // 「偶然より一緒に出やすい」方向だけを数える
+                    vals.push(w * lr);
+                }
+            }
+        }
+        vals.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        // 強い上位 3 語の平均（多い文脈ほど得をしないように）
+        let v = py_sum(vals.iter().take(3).copied()) / 3.0;
+        self.topic_cache.insert(key.to_string(), v);
+        v
+    }
+
+    /// 確率を順に更新して並べ直す。
+    ///
+    /// 学習を効かせるのは、その位置で辞書のコストが最良から margin 以内の候補（elig）だけ。
+    /// 品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
+    fn rerank(&mut self, r: &str, scored: &Scored, prev_surface: &str) -> Vec<Candidate> {
+        let t = self.p.temp;
+        let m = scored.values().map(|v| v.0).fold(f64::INFINITY, f64::min);
+        let w: Vec<f64> = scored.values().map(|v| (-(v.0 - m) / t).exp()).collect();
+        let z = py_sum(w.iter().copied());
+        let mut p: Vec<f64> = w.iter().map(|x| x / z).collect();
+        let elig: Vec<usize> =
+            scored.values().enumerate().filter(|(_, v)| v.0 - m <= self.p.margin).map(|(i, _)| i).collect();
+        let mut why: Vec<Vec<String>> = vec![Vec::new(); scored.len()];
+
+        let mut update = |p: &mut Vec<f64>, counts: &crate::user_model::Counts, strength: f64, label: &str| {
+            let count = |i: usize| {
+                let (s, v) = scored.get_index(i).unwrap();
+                counts.get(&SurfClsRef(s, v.2)).copied().unwrap_or(0)
+            };
+            let ct: u64 = elig.iter().map(|&i| count(i) as u64).sum();
+            if ct == 0 {
+                return;
+            }
+            let mass = py_sum(elig.iter().map(|&i| p[i]));
+            let q: Vec<f64> = elig.iter().map(|&i| p[i] / mass).collect();
+            for (j, &i) in elig.iter().enumerate() {
+                let n = count(i);
+                p[i] = mass * (n as f64 + strength * q[j]) / (ct as f64 + strength);
+                if n != 0 {
+                    why[i].push(if label == "話題" { label.to_string() } else { format!("{label} {n}") });
+                }
+            }
+        };
+
+        if let Some(user) = self.user {
+            if let Some(u) = user.uni.get(r) {
+                if !u.is_empty() {
+                    update(&mut p, u, self.p.alpha, "頻度");
+                }
+            }
+            if !prev_surface.is_empty() {
+                if let Some(b) = user.bi.get(&PairRef(prev_surface, r)) {
+                    if !b.is_empty() {
+                        update(&mut p, b, self.p.beta, &format!("「{prev_surface}」のあと"));
+                    }
+                }
+            }
+        }
+        let keyed: Vec<(usize, String)> = match self.ctx {
+            Some(_) => elig
+                .iter()
+                .filter_map(|&i| word_key(scored.get_index(i).unwrap().0).map(|k| (i, k.to_string())))
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut fin: Vec<f64> = p.iter().map(|&x| -t * x.max(1e-300).ln()).collect();
+        if keyed.len() >= 2 {
+            let ctx = self.ctx.unwrap();
+            let tv: Vec<f64> = keyed.iter().map(|(_, k)| self.topic(k)).collect();
+            let cv: Vec<f64> = keyed.iter().map(|(_, k)| ctx.weights.get(k.as_str()).copied().unwrap_or(0.0)).collect();
+            let tmax = tv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let cmax = cv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for (j, (i, _)) in keyed.iter().enumerate() {
+                // 文脈に合う候補・いま書いている文書にもう出た語を、ほかの候補より上に（区切り方は変えない）
+                fin[*i] += t * self.p.w_topic * (tmax - tv[j]) + self.p.w_cache * (cmax - cv[j]);
+                if tv[j] > 0.0 && tv[j] == tmax {
+                    why[*i].push("話題".to_string());
+                }
+                if cv[j] > 0.0 && cv[j] == cmax {
+                    why[*i].push("文書に既出".to_string());
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..scored.len()).collect();
+        order.sort_by(|&a, &b| fin[a].partial_cmp(&fin[b]).unwrap()); // 安定な並べ替え（同点は先に入れた順）
+        order
+            .into_iter()
+            .map(|i| {
+                let (s, v) = scored.get_index(i).unwrap();
+                Candidate { surface: s.clone(), score: fin[i], rid: v.1, why: why[i].join("・") }
+            })
+            .collect()
+    }
+}
+
+/// 網の節（読みの i 文字目から end 文字目までの 1 語）。
+struct Node {
+    start: usize,
+    end: usize,
+    lid: u16,
+    rid: u16,
+    cost: f64,
+}
+
+pub struct Converter<'a> {
+    pub sys: &'a SystemDictionary,
+    pub user: Option<&'a UserModel>,
+    pub params: Params,
+}
+
+impl<'a> Converter<'a> {
+    pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
+        Converter { sys, user, params }
+    }
+
+    // ---- 変換 ---------------------------------------------------------
+
+    /// 読みを変換する。prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model::prev_marker）。
+    pub fn convert(&self, reading: &str, ctx: Option<&Context>, n_candidates: usize, prev: &str) -> Vec<Segment> {
+        let mut sc = Scorer::new(self, ctx);
+        let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
+        let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
+        let (path, nodes) = self.segment(&mut sc, reading, &chars);
+        let mut segs = Vec::with_capacity(path.len());
+        let (mut prev_rid, mut prev_surface) = (0u16, prev.to_string());
+        for (k, &nd) in path.iter().enumerate() {
+            let next_lid = if k + 1 < path.len() { nodes[path[k + 1]].lid } else { 0 };
+            let r = slice(nodes[nd].start, nodes[nd].end);
+            let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, next_lid);
+            prev_rid = cands[0].rid;
+            prev_surface = cands[0].surface.clone();
+            segs.push(Segment {
+                reading: r.to_string(),
+                surface: cands[0].surface.clone(),
+                candidates: cands.into_iter().take(n_candidates).collect(),
+            });
+        }
+        segs
+    }
+
+    /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
+    fn segment(&self, sc: &mut Scorer<'_>, reading: &str, chars: &[usize]) -> (Vec<usize>, Vec<Node>) {
+        let n = chars.len() - 1;
+        let mut nodes = vec![Node { start: 0, end: 0, lid: 0, rid: 0, cost: 0.0 }]; // 0 番は文頭
+        let mut starts: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let mut has1 = false;
+            for j in i + 1..=n.min(i + self.sys.max_key_len) {
+                let r = &reading[chars[i]..chars[j]];
+                for e in sc.lattice_entries(r) {
+                    starts[i].push(nodes.len());
+                    nodes.push(Node { start: i, end: j, lid: e.lid, rid: e.rid, cost: e.cost });
+                    has1 = has1 || j == i + 1;
+                }
+            }
+            if !has1 {
+                // 辞書にない 1 文字は、そのまま残す道を用意する
+                let nid = self.sys.noun_id;
+                starts[i].push(nodes.len());
+                nodes.push(Node { start: i, end: i + 1, lid: nid, rid: nid, cost: 10000.0 });
+            }
+        }
+
+        let mut total = vec![f64::INFINITY; nodes.len()];
+        total[0] = 0.0;
+        let mut back = vec![0usize; nodes.len()];
+        let mut ends: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        ends[0].push(0);
+        for i in 0..n {
+            if ends[i].is_empty() || starts[i].is_empty() {
+                continue;
+            }
+            for &c in &starts[i] {
+                let lid = nodes[c].lid;
+                // いちばん小さい道（同点なら先の節。numpy の argmin と同じ）
+                let mut best_p = ends[i][0];
+                let mut best = total[best_p] + self.sys.conn(nodes[best_p].rid, lid) as f64;
+                for &p in &ends[i][1..] {
+                    let v = total[p] + self.sys.conn(nodes[p].rid, lid) as f64;
+                    if v < best {
+                        best = v;
+                        best_p = p;
+                    }
+                }
+                total[c] = best + nodes[c].cost;
+                back[c] = best_p;
+            }
+            for &c in &starts[i] {
+                ends[nodes[c].end].push(c);
+            }
+        }
+        let last = &ends[n];
+        let mut node = last[0];
+        let mut best = total[node] + self.sys.conn(nodes[node].rid, 0) as f64;
+        for &c in &last[1..] {
+            let v = total[c] + self.sys.conn(nodes[c].rid, 0) as f64;
+            if v < best {
+                best = v;
+                node = c;
+            }
+        }
+        let mut path = Vec::new();
+        while node != 0 {
+            path.push(node);
+            node = back[node];
+        }
+        path.reverse();
+        (path, nodes)
+    }
+
+    /// 2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。
+    fn candidates(
+        &self,
+        sc: &mut Scorer<'_>,
+        r: &str,
+        prev_rid: u16,
+        prev_surface: &str,
+        next_lid: u16,
+    ) -> Vec<Candidate> {
+        let mut scored: Scored = IndexMap::new();
+        for e in sc.all_entries(r).iter() {
+            let v = e.cost + (self.sys.conn(prev_rid, e.lid) + self.sys.conn(e.rid, next_lid)) as f64;
+            let cls = self.sys.cls[e.lid as usize];
+            match scored.get_mut(e.surface.as_ref()) {
+                Some(old) if v < old.0 => *old = (v, e.rid, cls),
+                Some(_) => {}
+                None => {
+                    scored.insert(e.surface.to_string(), (v, e.rid, cls));
+                }
+            }
+        }
+        let nid = self.sys.noun_id;
+        if scored.is_empty() {
+            scored.insert(r.to_string(), (10000.0, nid, Cls::N));
+        }
+        let worst = scored.values().map(|v| v.0).fold(f64::NEG_INFINITY, f64::max);
+        for s in [r.to_string(), to_kata(r)] {
+            // ひらがな・カタカナはいつも候補に
+            scored.entry(s).or_insert((worst + 1000.0, nid, Cls::N));
+        }
+        sc.rerank(r, &scored, prev_surface)
+    }
+
+    pub fn convert_text(&self, reading: &str, ctx: Option<&Context>, prev: &str) -> String {
+        self.convert(reading, ctx, 1, prev).into_iter().map(|s| s.surface).collect()
+    }
+
+    // ---- 予測変換（打ちかけの読みから語を出す） ------------------------
+
+    /// 打ちかけの読み prefix で始まる語を出す。
+    ///
+    /// 同じ読みの中の順番は変換と同じ並べ直し（頻度・直前の語・話題・繰り返し）。
+    /// 読みをまたいで比べるときは、辞書のコストに、よく打つ語・文脈に合う語の分をそのまま足す。
+    pub fn predict(&self, prefix: &str, ctx: Option<&Context>, n: usize, prev: &str) -> Vec<Candidate> {
+        let mut sc = Scorer::new(self, ctx);
+        let plen = prefix.chars().count();
+        let mut readings: BTreeSet<String> = BTreeSet::new();
+        if plen >= 2 {
+            readings.extend(self.sys.readings_with_prefix(prefix, 5).map(str::to_string));
+        }
+        if let Some(user) = sc.user {
+            readings
+                .extend(user.uni.keys().filter(|r| r.starts_with(prefix) && r.chars().count() <= plen + 8).cloned());
+            readings.extend(user.words.keys().filter(|r| r.starts_with(prefix)).cloned());
+        }
+        let t = self.params.temp;
+        let mut scores: IndexMap<String, (f64, String)> = IndexMap::new();
+        for r in &readings {
+            let mut scored: Scored = IndexMap::new();
+            for e in sc.all_entries(r).iter().take(30) {
+                if e.surface == r.as_str() || matches!(self.sys.major[e.lid as usize].as_str(), "助詞" | "助動詞")
+                {
+                    continue;
+                }
+                let cls = self.sys.cls[e.lid as usize];
+                match scored.get_mut(e.surface.as_ref()) {
+                    Some(old) if e.cost < old.0 => *old = (e.cost, e.rid, cls),
+                    Some(_) => {}
+                    None => {
+                        scored.insert(e.surface.to_string(), (e.cost, e.rid, cls));
+                    }
+                }
+            }
+            if scored.is_empty() {
+                continue;
+            }
+            let base = scored.values().map(|v| v.0).fold(f64::INFINITY, f64::min);
+            let used = sc.user.map(|u| u.surfaces(r)).unwrap_or_default();
+            for c in sc.rerank(r, &scored, prev).into_iter().take(5) {
+                // 長い読みほど打つ手間が省けるので少しだけ上げる
+                let extra = 150 * (r.chars().count() as i64 - plen as i64);
+                let mut v = base + c.score
+                    - extra as f64
+                    - t * (used.get(c.surface.as_str()).copied().unwrap_or(0) as f64).ln_1p();
+                if let (Some(ctx), Some(k)) = (sc.ctx, word_key(&c.surface)) {
+                    v -= t * self.params.w_topic * sc.topic(k)
+                        + self.params.w_cache * ctx.weights.get(k).copied().unwrap_or(0.0);
+                }
+                match scores.get_mut(&c.surface) {
+                    Some(old) if v < old.0 => *old = (v, c.why),
+                    Some(_) => {}
+                    None => {
+                        scores.insert(c.surface, (v, c.why));
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(String, (f64, String))> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap());
+        ranked.into_iter().take(n).map(|(s, (v, why))| Candidate { surface: s, score: v, rid: 0, why }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::py_sum;
+
+    #[test]
+    fn compensated_sum() {
+        // Python 3.12 以降：sum([0.1] * 10) == 1.0、sum([1e16, 1.0, -1e16]) == 1.0
+        assert_eq!(py_sum([0.1; 10]), 1.0);
+        assert_eq!(py_sum([1e16, 1.0, -1e16]), 1.0);
+        assert_eq!(py_sum([]), 0.0);
+    }
+}

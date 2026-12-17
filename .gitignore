@@ -5,3 +5,7 @@ data/mozc/
 # 精度を測るための自分の文章の写しと結果（PC の中だけ）
 corpus/
 *.json
+# Rust の組み立ての置き場
+target/
+# 形態素解析の辞書（scripts/fetch_data.sh で取ってくる。ライセンスの全文も一緒に来る）
+data/sudachi/

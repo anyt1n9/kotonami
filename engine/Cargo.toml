@@ -1,0 +1,26 @@
+[package]
+name = "kotonami-engine"
+version = "0.1.0"
+edition = "2021"
+description = "kotonami の変換エンジン（自分の文章と文脈で候補を並べ直すかな漢字変換）"
+publish = false
+
+[dependencies]
+anyhow = "1"
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# 形態素解析。SudachiPy 0.7.0 の中身と同じもの（Apache-2.0）。crates.io にはないので、公式の git の版を使う
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs", tag = "v0.7.0" }
+
+[[bin]]
+name = "kotonami-demo"
+path = "src/bin/demo.rs"
+
+[[bin]]
+name = "kotonami-eval"
+path = "src/bin/evaluate.rs"
+
+[[bin]]
+name = "kotonami-tune"
+path = "src/bin/tune.rs"

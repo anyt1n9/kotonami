@@ -1,53 +1,102 @@
-# 日本語入力（仮）— 変換エンジンの試作
+# kotonami — 日本語入力の変換エンジン
 
 自分の文章と、いま書いている文脈から、合う漢字を変換の一番上に出す。設計と結果は [DESIGN.md](DESIGN.md)。
+
+変換の本体は Rust（`engine/`）。最初に Python で作った試作（`ime/` など）は、同じ計算を確かめる見本と、
+やり方を試す道具として残している。2 つは同じ文章から同じ結果を出す（下の「Rust 版と Python 版の確かめ」）。
 
 ## ファイル
 
 | ファイル | 中身 |
 |---|---|
-| `ime/dictionary.py` | システム辞書（Mozc のオープンソース版、約 128 万語）と、品詞どうしのつながりのコスト |
-| `ime/analyze.py` | 文章を読み（打つときのひらがな）と表記に分ける（SudachiPy） |
-| `ime/user_model.py` | あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す |
-| `ime/engine.py` | 変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換 |
-| `demo.py` | 見本：同じ「かんしょう」が文脈で 鑑賞・観賞・干渉 に変わる |
-| `evaluate.py` | 精度を測る（辞書だけ／学習／文脈／打ちながら学ぶ） |
-| `tune.py` | 強さを 1 つずつ動かして合わせる（調整用の文章だけを使う） |
+| `engine/src/dictionary.rs` | システム辞書（Mozc のオープンソース版、約 128 万語）と、品詞どうしのつながりのコスト |
+| `engine/src/analyze.rs` | 文章を読み（打つときのひらがな）と表記に分ける（Sudachi） |
+| `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す |
+| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換 |
+| `engine/src/eval.rs` | 精度を測る |
+| `engine/src/bin/` | `kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる） |
+| `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身） |
+| `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
 
-## 動かし方
+## 動かし方（Rust 版）
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-scripts/fetch_data.sh          # 辞書を data/mozc に取ってくる（約 60MB。初回の読み込みで写しを作る）
-.venv/bin/python demo.py
-.venv/bin/python evaluate.py --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
-.venv/bin/python tune.py --train 自分の文章1.md --dev 調整用の文章.md   # 強さを合わせる（試験の文章は渡さない）
+scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
+cargo build --release
+./target/release/kotonami-demo
+./target/release/kotonami-eval --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
+./target/release/kotonami-tune --train 自分の文章1.md --dev 調整用の文章.md   # 試験の文章は渡さない
+cargo test --release                  # 文字の扱い・学習・合計の計算などの小さな試験
 ```
+
+辞書の置き場所は `data/`（変えるときは環境変数 `KOTONAMI_DATA`）。
+`kotonami-eval` には、句ごとの結果を書き出す `--examples 結果.jsonl`、強さを変える `--params '{"alpha": 4}'`、
+学習した記録を保存する `--save-model 学習.json` がある（保存の形は Python 版と同じで、どちらでも読める）。
 
 使い方（コードから）：
 
-```python
-from ime.analyze import Analyzer
-from ime.dictionary import SystemDictionary
-from ime.engine import Context, Converter
-from ime.user_model import UserModel, prev_marker
+```rust
+use kotonami_engine::analyze::Analyzer;
+use kotonami_engine::dictionary::SystemDictionary;
+use kotonami_engine::engine::{Context, Converter, Params};
+use kotonami_engine::user_model::{prev_marker, UserModel};
 
-a, d, u = Analyzer(), SystemDictionary('data/mozc'), UserModel()
-u.learn_text(open('自分の文章.txt').read(), a, d)   # 自分の文章から学ぶ
-conv = Converter(d, u)
-before = '水槽の熱帯魚を'                           # カーソルの前の文章
-segs = conv.convert('かんしょうした', Context.from_text(before, a), prev=prev_marker(before))
-print(''.join(s.surface for s in segs))             # 観賞した
-print([(c.surface, c.why) for c in segs[0].candidates[:3]])
-u.save('学習.json')                                 # PC の中に保存（本番では暗号化する）
+let sys = SystemDictionary::open("data/mozc".as_ref())?;
+let mut an = Analyzer::open("data/sudachi/system.dic".as_ref())?;
+let mut user = UserModel::new();
+user.learn_text(&std::fs::read_to_string("自分の文章.txt")?, &mut an, &sys); // 自分の文章から学ぶ
+let conv = Converter::new(&sys, Some(&user), Params::default());
+let before = "水槽の熱帯魚を";                                                  // カーソルの前の文章
+let ctx = Context::from_text(before, &mut an, 300);
+let segs = conv.convert("かんしょうした", Some(&ctx), 8, prev_marker(before));
+println!("{}", segs.iter().map(|s| s.surface.as_str()).collect::<String>());   // 熱帯魚の話をよく書いていれば「観賞した」
+user.save("学習.json".as_ref())?;                                              // PC の中に保存（本番では暗号化する）
 ```
+
+## 動かし方（Python の試作）
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（entries.pkl・conn.npy）を作る
+.venv/bin/python demo.py
+.venv/bin/python evaluate.py --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
+.venv/bin/python tune.py --train 自分の文章1.md --dev 調整用の文章.md
+```
+
+## Rust 版と Python 版の確かめ（2026-12-17）
+
+同じ辞書の版（Mozc・SudachiDict を `fetch_data.sh` と `requirements.txt` で固定）で、自分の技術文書を使って比べた。
+
+| 比べたもの | 結果 |
+|---|---|
+| 学習した中身（読み 1,794・延べ 28,456 語・直前の語との組 7,912 など） | 項目も並び順もすべて同じ |
+| 変換の結果（試験 484 句・調整用 786 句 × 4 条件） | すべて同じ |
+| 変換の候補（上位 5 つ・上がった理由・点数）と予測変換（573 句） | 点数の最後の桁まで同じ |
+| 強さの調整（tune） | 同じ |
+
+同じになるように合わせた所：
+
+- 合計は Python 3.12 からの `sum()` と同じ、誤差を補う足し方（Neumaier の方法）。
+- 文字の判定（`isdigit`・`isspace`）と行の分け方（`splitlines`）は、Python と同じ範囲の表を使う（`engine/src/pytables.rs`）。
+- 候補の並びは覚えた順のまま持ち、同点のときは先に入れた順（Python の辞書と同じ）。
+
+違いは 1 つ：予測変換で点数がまったく同じ候補の順は、Python 版では実行ごとに変わることがある
+（読みの集合の順が実行ごとに変わるため）。Rust 版はいつも同じ順。
+
+| | Rust 版 | Python 版 |
+|---|---|---|
+| 辞書を読んで見本を動かす | 0.8 秒・最大 184MB | 1.8 秒・最大 669MB（2 回目から。初回は写しを作る） |
+| 1 句の変換 | 0.1〜0.3 ミリ秒 | 1〜3 ミリ秒 |
+| 強さの調整（22 通り） | 17 秒 | 57 秒 |
 
 ## ライセンス
 
 | 使うもの | ライセンス |
 |---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト（`scripts/fetch_data.sh` で取ってくる。リポジトリには入れない） | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン）。全文は取ってきた `data/mozc/LICENSE`・`README.txt` |
-| SudachiPy・SudachiDict core | Apache-2.0 |
+| SudachiDict core（同じく取ってくる） | Apache-2.0。全文は `data/sudachi/LICENSE-2.0.txt` |
+| sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
+| Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 
 このリポジトリ自体のライセンスはまだ決めていない（決めるまでは、ほかの人が使う・配ることは許していない状態）。
-決めるときは、上の 2 つと合うものを選び、配布するものには 2 つの全文を同梱する。
+決めるときは、上のものと合うものを選び、配布するものにはそれぞれの全文を同梱する。
