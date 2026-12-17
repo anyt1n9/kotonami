@@ -1,0 +1,349 @@
+"""かな漢字変換のエンジン（試作）。2 段階で変換する。
+
+1 段目：区切り方を決める
+  読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
+  （品詞どうし）が最小の道を選ぶ（ビタビ法）。ここではあなたの記録は「辞書にない語」と
+  「あなたがひらがなで書く語」を足すことにだけ使う。
+2 段目：区切った語ごとに候補を並べ直す
+  前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
+  あなたの記録で順に更新する。
+  - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
+  - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
+  - 話題（topic）     : 文脈の語 1 つ 1 つについて、あなたの過去の文章でその候補と同じ段落に
+                        「偶然より出やすいか・出にくいか」を足し合わせる（単純ベイズ。記録の少ない候補は中立に）
+  - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
+
+区切り方まで学習で動かすと、辞書のコストは品詞ごとに基準が違う（助詞・接尾語はコスト 0 など）ため、
+1 回使っただけの短い語が区切り方ごと変えてしまう（試作の 1 回目で「配置」→「は位置」・「起動」→「黄同」）。
+Mozc も、学習で区切りではなく候補の順番を変える作りにしている。
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+
+from .analyze import Analyzer, sentences, word_key
+from .dictionary import SystemDictionary
+from .user_model import BOS, UserModel
+
+CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
+
+
+@dataclass
+class Params:
+    """既定の値は、自分の技術文書の一部で学習し、残りで確かめて 1 つずつ合わせたもの（tune.py・DESIGN.md）。"""
+    temp: float = 500.0        # コストと確率の換算（コスト = -temp × log 確率）
+    alpha: float = 8.0         # 個人の頻度：辞書をどれだけ信じるか（大きいほど辞書寄り）
+    beta: float = 0.5          # 直前の語：同上
+    w_topic: float = 1.0       # 話題の強さ（文脈との関連の対数比に掛ける）
+    mu: float = 1.0            # 話題：記録の少ない候補を中立に寄せる強さ
+    w_cache: float = 1500.0    # 文書内の繰り返しの強さ
+    lattice_limit: int = 60    # 1 つの読みで網に入れる候補の数（あなたが使った表記は必ず入れる）
+    user_word_cost: int = 5000  # 自分の辞書に足した語のコスト
+    context_chars: int = 300   # 文脈として読む、カーソルの前の文字数
+    seg_w: float = 300.0       # 1 段目：よく使う内容語を上げる強さ（× log(1+回数)）
+    seg_cap: float = 1500.0    # 1 段目：上げる幅の上限
+    margin: float = 3000.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
+    use_user: bool = True
+    use_context: bool = True
+
+
+@dataclass
+class Context:
+    """カーソルの前の文章から取り出した、話題の手がかり（語の芯 → 近さの重み）。"""
+    weights: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_text(cls, text: str, analyzer: Analyzer, max_chars: int = 300) -> 'Context':
+        text = text[-max_chars:]
+        weights: dict[str, float] = {}
+        pos = 0
+        n = len(text)
+        for sent in sentences(text):
+            idx = text.find(sent, pos)
+            pos = idx + len(sent) if idx >= 0 else pos
+            for t in analyzer.tokens(sent, 'A') + analyzer.tokens(sent, 'C'):
+                if t.content and t.key:
+                    w = 1.0 / (1.0 + max(0, n - pos) / 100.0)
+                    weights[t.key] = max(weights.get(t.key, 0.0), w)
+        return cls(weights)
+
+
+@dataclass
+class Candidate:
+    surface: str
+    score: float
+    rid: int = 0
+    why: str = ''   # 何で上がったか（「頻度」「直前の語」「話題」「繰り返し」）
+
+
+@dataclass
+class Segment:
+    reading: str
+    surface: str
+    candidates: list = field(default_factory=list)
+
+
+class _Scorer:
+    """1 回の変換のあいだの、読みごとの候補と話題の計算を覚えておく。"""
+
+    def __init__(self, conv: 'Converter', ctx: Optional[Context]) -> None:
+        self.c = conv
+        self.p = conv.params
+        self.user = conv.user if self.p.use_user else None
+        self.ctx = ctx if (ctx and self.p.use_context and conv.user) else None
+        self._topic: dict[str, float] = {}
+        self._ents: dict[str, list] = {}
+
+    def all_entries(self, r: str) -> list:
+        if r in self._ents:
+            return self._ents[r]
+        ents = list(self.c.sys.lookup(r))
+        if self.user:
+            have = {e[0] for e in ents}
+            # あなたがこの読みで選んできた表記で、辞書にないもの（ひらがな書きの「すべて」など）。
+            # 品詞は辞書のいちばん出やすい語に合わせ、コストは少し高めにする（2 段目で上がる）
+            if ents:
+                for s, cls in self.user.uni.get(r, ()):
+                    if s not in have:
+                        # 同じ品詞の分類の項目があればそれに、なければいちばん出やすい語に合わせる
+                        e0 = next((e for e in ents if self.c.sys.cls[e[1]] == cls), ents[0])
+                        ents.append((s, e0[1], e0[2], e0[3] + 1000))
+                        have.add(s)
+            nid = self.c.sys.noun_id
+            for s in self.user.user_words(r):
+                if s not in have:
+                    ents.append((s, nid, nid, self.p.user_word_cost))
+                    have.add(s)
+        self._ents[r] = ents
+        return ents
+
+    def lattice_entries(self, r: str) -> list:
+        ents = self.all_entries(r)
+        if self.user:
+            used = self.user.surfaces(r)
+            mine = self.user.user_words(r)
+            if len(ents) > self.p.lattice_limit:
+                ents = ents[: self.p.lattice_limit] + [e for e in ents[self.p.lattice_limit:]
+                                                       if e[0] in used or e[0] in mine]
+            # よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき）
+            u = self.user.uni.get(r)
+            if u and len(r) >= 2 and self.p.seg_w:
+                out = []
+                for s, l_, r_, c_ in ents:
+                    cls = self.c.sys.cls[l_]
+                    n = u.get((s, cls), 0) if cls in CONTENT_CLASSES else 0
+                    if n:
+                        c_ = c_ - min(self.p.seg_cap, self.p.seg_w * math.log1p(n))
+                    out.append((s, l_, r_, c_))
+                ents = out
+        elif len(ents) > self.p.lattice_limit:
+            ents = ents[: self.p.lattice_limit]
+        return ents
+
+    def topic(self, key: str) -> float:
+        """文脈が key（候補の語の芯）をどれだけ支持するか：近さ × log( P(文脈の語 | key) / P(文脈の語) ) の、正の上位 3 つの平均。
+
+        P(w | key) = (同じ段落に出た回数 + mu × P(w)) / (key が出た段落の数 + mu)。
+        key の記録が少なければ P(w) に寄る（対数が 0 ＝ 中立）。
+        """
+        if key not in self._topic:
+            u = self.c.user
+            n = max(u.n_units, 1)
+            ks = u.key_count.get(key, 0)
+            vals = []
+            if ks:
+                for ck, w in self.ctx.weights.items():
+                    kw = u.key_count.get(ck, 0)
+                    c = u.cooc[ck].get(key, 0) if ck in u.cooc else 0
+                    if ck == key or not kw or not c:
+                        continue
+                    pw = kw / n
+                    lr = math.log((c + self.p.mu * pw) / (ks + self.p.mu) / pw)
+                    if lr > 0:  # 「偶然より一緒に出やすい」方向だけを数える
+                        vals.append(w * lr)
+            vals.sort(reverse=True)
+            self._topic[key] = sum(vals[:3]) / 3.0  # 強い上位 3 語の平均（多い文脈ほど得をしないように）
+        return self._topic[key]
+
+    def rerank(self, r: str, scored: dict, prev_surface: str) -> list[Candidate]:
+        """scored：表記 → (その位置での辞書のコスト, 右 ID, 品詞の分類)。確率を順に更新して並べ直す。
+
+        学習を効かせるのは、その位置で辞書のコストが最良から margin 以内の候補（elig）だけ。
+        品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
+        """
+        T = self.p.temp
+        m = min(v[0] for v in scored.values())
+        w = {s: math.exp(-(v[0] - m) / T) for s, v in scored.items()}
+        z = sum(w.values())
+        p = {s: w[s] / z for s in scored}
+        elig = [s for s, v in scored.items() if v[0] - m <= self.p.margin]
+        why = {s: [] for s in scored}
+
+        def update(counts, strength, label):
+            ct = sum(counts.get((s, scored[s][2]), 0) for s in elig)
+            if not ct:
+                return
+            mass = sum(p[s] for s in elig)
+            q = {s: p[s] / mass for s in elig}
+            for s in elig:
+                n = counts.get((s, scored[s][2]), 0)
+                p[s] = mass * (n + strength * q[s]) / (ct + strength)
+                if n:
+                    why[s].append(label if label == '話題' else f'{label} {n}')
+
+        if self.user:
+            u = self.user.uni.get(r)
+            if u:
+                update(u, self.p.alpha, '頻度')
+            b = self.user.bi.get((prev_surface, r)) if prev_surface else None
+            if b:
+                update(b, self.p.beta, f'「{prev_surface}」のあと')
+        keyed = {}
+        if self.ctx:
+            keyed = {s: word_key(s) for s in elig}
+            keyed = {s: k for s, k in keyed.items() if k}
+        final = {s: -T * math.log(max(p[s], 1e-300)) for s in scored}
+        if len(keyed) >= 2:
+            t = {s: self.topic(k) for s, k in keyed.items()}
+            c = {s: self.ctx.weights.get(k, 0.0) for s, k in keyed.items()}
+            tmax, cmax = max(t.values()), max(c.values())
+            for s in keyed:
+                # 文脈に合う候補・いま書いている文書にもう出た語を、ほかの候補より上に（区切り方は変えない）
+                final[s] += T * self.p.w_topic * (tmax - t[s]) + self.p.w_cache * (cmax - c[s])
+                if t[s] > 0 and t[s] == tmax:
+                    why[s].append('話題')
+                if c[s] > 0 and c[s] == cmax:
+                    why[s].append('文書に既出')
+        ranked = sorted(final.items(), key=lambda kv: kv[1])
+        return [Candidate(s, v, scored[s][1], '・'.join(why[s])) for s, v in ranked]
+
+
+class Converter:
+    def __init__(self, sysdict: SystemDictionary, user: Optional[UserModel] = None,
+                 params: Optional[Params] = None) -> None:
+        self.sys = sysdict
+        self.user = user
+        self.params = params or Params()
+
+    # ---- 変換 ---------------------------------------------------------
+    def convert(self, reading: str, ctx: Optional[Context] = None, n_candidates: int = 8,
+                prev: str = BOS) -> list[Segment]:
+        """prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model.prev_marker）。"""
+        sc = _Scorer(self, ctx)
+        path, rd, lid = self._segment(sc, reading)
+        segs = []
+        prev_rid, prev_surface = 0, prev
+        for k, nd in enumerate(path):
+            next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
+            cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, next_lid)
+            segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
+            prev_rid, prev_surface = cands[0].rid, cands[0].surface
+        return segs
+
+    def _segment(self, sc: _Scorer, reading: str):
+        """1 段目：辞書のコストで区切り方を決める（ビタビ法）。"""
+        n = len(reading)
+        conn = self.sys.conn
+        rd, lid, rid, cost, end = [''], [0], [0], [0.0], [0]   # 0 番は文頭
+        starts: list[list[int]] = [[] for _ in range(n)]
+        for i in range(n):
+            has1 = False
+            for j in range(i + 1, min(n, i + self.sys.max_key_len) + 1):
+                r = reading[i:j]
+                for _, l_, r_, c_ in sc.lattice_entries(r):
+                    starts[i].append(len(rd))
+                    rd.append(r); lid.append(l_); rid.append(r_); cost.append(c_); end.append(j)
+                    has1 = has1 or j == i + 1
+            if not has1:  # 辞書にない 1 文字は、そのまま残す道を用意する
+                nid = self.sys.noun_id
+                starts[i].append(len(rd))
+                rd.append(reading[i]); lid.append(nid); rid.append(nid); cost.append(10000.0); end.append(i + 1)
+
+        lid_a, rid_a, cost_a = np.array(lid), np.array(rid), np.array(cost)
+        total = np.full(len(rd), np.inf); total[0] = 0.0
+        back = np.zeros(len(rd), dtype=np.int64)
+        ends: list[list[int]] = [[] for _ in range(n + 1)]
+        ends[0] = [0]
+        for i in range(n):
+            prev, cur = ends[i], starts[i]
+            if not prev or not cur:
+                continue
+            pa, ca = np.array(prev), np.array(cur)
+            M = total[pa][:, None] + conn[rid_a[pa]][:, lid_a[ca]]
+            bi = M.argmin(axis=0)
+            total[ca] = M[bi, np.arange(len(cur))] + cost_a[ca]
+            back[ca] = pa[bi]
+            for c in cur:
+                ends[end[c]].append(c)
+        last = np.array(ends[n])
+        node = int(last[int((total[last] + conn[rid_a[last], 0]).argmin())])
+        path = []
+        while node != 0:
+            path.append(node)
+            node = int(back[node])
+        path.reverse()
+        return path, rd, lid
+
+    def _candidates(self, sc: _Scorer, r: str, prev_rid: int, prev_surface: str,
+                    next_lid: int) -> list[Candidate]:
+        """2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。"""
+        conn = self.sys.conn
+        scored: dict[str, tuple] = {}
+        for s, l_, r_, c_ in sc.all_entries(r):
+            v = c_ + conn[prev_rid, l_] + conn[r_, next_lid]
+            if s not in scored or v < scored[s][0]:
+                scored[s] = (float(v), r_, self.sys.cls[l_])
+        nid = self.sys.noun_id
+        if not scored:
+            scored[r] = (10000.0, nid, 'N')
+        worst = max(v[0] for v in scored.values())
+        kata = ''.join(chr(ord(ch) + 0x60) if 'ぁ' <= ch <= 'ゖ' else ch for ch in r)
+        for s in (r, kata):  # ひらがな・カタカナはいつも候補に
+            scored.setdefault(s, (worst + 1000.0, nid, 'N'))
+        return sc.rerank(r, scored, prev_surface)
+
+    def convert_text(self, reading: str, ctx: Optional[Context] = None, prev: str = BOS) -> str:
+        return ''.join(s.surface for s in self.convert(reading, ctx, n_candidates=1, prev=prev))
+
+    # ---- 予測変換（打ちかけの読みから語を出す） ------------------------
+    def predict(self, prefix: str, ctx: Optional[Context] = None, n: int = 8,
+                prev: str = BOS) -> list[Candidate]:
+        """打ちかけの読み prefix で始まる語を出す。
+
+        同じ読みの中の順番は変換と同じ並べ直し（頻度・直前の語・話題・繰り返し）。
+        読みをまたいで比べるときは、辞書のコストに、よく打つ語・文脈に合う語の分をそのまま足す。
+        """
+        sc = _Scorer(self, ctx)
+        readings = set()
+        if len(prefix) >= 2:
+            readings.update(self.sys.readings_with_prefix(prefix, max_extra=5))
+        if sc.user:
+            readings.update(r for r in sc.user.uni if r.startswith(prefix) and len(r) <= len(prefix) + 8)
+            readings.update(r for r in sc.user.words if r.startswith(prefix))
+        T = self.params.temp
+        scores: dict[str, tuple] = {}
+        for r in readings:
+            scored: dict[str, tuple] = {}
+            for s, l_, r_, c_ in sc.all_entries(r)[:30]:
+                if s == r or self.sys.major[l_] in ('助詞', '助動詞'):
+                    continue
+                if s not in scored or c_ < scored[s][0]:
+                    scored[s] = (float(c_), r_, self.sys.cls[l_])
+            if not scored:
+                continue
+            base = min(v[0] for v in scored.values())
+            used = sc.user.surfaces(r) if sc.user else {}
+            for c in sc.rerank(r, scored, prev)[:5]:
+                # 長い読みほど打つ手間が省けるので少しだけ上げる
+                v = base + c.score - 150 * (len(r) - len(prefix)) - T * math.log1p(used.get(c.surface, 0))
+                k = word_key(c.surface)
+                if sc.ctx and k:
+                    v -= T * self.params.w_topic * sc.topic(k) + self.params.w_cache * sc.ctx.weights.get(k, 0.0)
+                if c.surface not in scores or v < scores[c.surface][0]:
+                    scores[c.surface] = (v, c.why)
+        ranked = sorted(scores.items(), key=lambda kv: kv[1][0])[:n]
+        return [Candidate(s, v, 0, why) for s, (v, why) in ranked]

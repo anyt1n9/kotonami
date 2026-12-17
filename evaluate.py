@@ -1,0 +1,134 @@
+"""あなたの文章で、変換の精度を測る。
+
+学習に使っていない文章の各句（句読点・英数字で区切った日本語のまとまり）を、読みに戻してから変換し、
+元の表記と一致するかを数える。カーソルの前の文脈は、その文書の中で前にある文章（最大 300 字）。
+
+条件
+  A 辞書だけ
+  B あなたの過去の文章から学習（頻度・直前の語・自分の辞書）
+  C B ＋ 文脈（話題・文書内の繰り返し）
+  D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
+
+使い方：python evaluate.py --train a.md b.md --test c.md [--dev]
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+import time
+
+from ime.analyze import Analyzer, has_kanji, sentences
+from ime.dictionary import SystemDictionary
+from ime.engine import Context, Converter, Params
+from ime.user_model import UserModel, prev_marker
+
+BREAK_POS = {'補助記号', '空白', '記号'}
+
+
+def lev(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def iter_lines(text: str, analyzer: Analyzer):
+    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)"""
+    so_far = ''
+    for line in text.splitlines():
+        items = []
+        for sent in sentences(line):
+            consumed = ''
+            cur = []
+
+            def flush():
+                if cur:
+                    r = ''.join(t.reading for t in cur)
+                    s = ''.join(t.surface for t in cur)
+                    if len(r) >= 3 and has_kanji(s):
+                        items.append((r, s, (so_far + consumed_before[0])[-300:],
+                                      prev_marker(consumed_before[0])))
+                cur.clear()
+
+            consumed_before = ['']
+            for t in analyzer.tokens(sent, 'A'):
+                if t.reading is None or t.pos in BREAK_POS:
+                    flush()
+                    consumed += t.surface
+                    consumed_before[0] = consumed
+                    continue
+                if not cur:
+                    consumed_before[0] = consumed
+                cur.append(t)
+                consumed += t.surface
+            flush()
+            so_far += sent
+        so_far += '\n'
+        yield items, line
+
+
+def run(sysdict, analyzer, base_user, test_text, params, online, label, collect=None):
+    user = copy.deepcopy(base_user) if base_user else None
+    conv = Converter(sysdict, user, params)
+    n = exact = chars = errs = 0
+    t0 = time.time()
+    for items, line in iter_lines(test_text, analyzer):
+        for r, s, ctx_text, prev in items:
+            ctx = Context.from_text(ctx_text, analyzer, params.context_chars) if params.use_context and user else None
+            out = conv.convert_text(r, ctx, prev)
+            n += 1
+            exact += out == s
+            e = lev(out, s)
+            errs += e
+            chars += len(s)
+            if collect is not None:
+                collect.setdefault((r, s), {})[label] = out
+        if online and user:
+            user.learn_text(line, analyzer, sysdict)
+    dt = time.time() - t0
+    return {'条件': label, '句の数': n, '完全一致': round(100 * exact / n, 1),
+            '文字の正解率': round(100 * (1 - errs / chars), 2), '秒': round(dt, 1)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--train', nargs='*', default=[])
+    ap.add_argument('--test', required=True)
+    ap.add_argument('--examples', default='')
+    ap.add_argument('--params', default='{}')
+    args = ap.parse_args()
+
+    analyzer = Analyzer()
+    sysdict = SystemDictionary('data/mozc')
+    user = UserModel()
+    for path in args.train:
+        with open(path, encoding='utf-8') as f:
+            user.learn_text(f.read(), analyzer, sysdict)
+    with open(args.test, encoding='utf-8') as f:
+        test_text = f.read()
+    print('学習した量:', json.dumps(user.stats(), ensure_ascii=False), file=sys.stderr)
+
+    extra = json.loads(args.params)
+    P = lambda **kw: Params(**{**extra, **kw})
+    collect: dict = {}
+    rows = [
+        run(sysdict, analyzer, None, test_text, P(use_user=False, use_context=False), False, 'A 辞書だけ', collect),
+        run(sysdict, analyzer, user, test_text, P(use_context=False), False, 'B 過去の文章から学習', collect),
+        run(sysdict, analyzer, user, test_text, P(), False, 'C B＋文脈', collect),
+        run(sysdict, analyzer, user, test_text, P(), True, 'D C＋打ちながら学ぶ', collect),
+    ]
+    for row in rows:
+        print(json.dumps(row, ensure_ascii=False))
+    if args.examples:
+        with open(args.examples, 'w', encoding='utf-8') as f:
+            for (r, s), outs in collect.items():
+                f.write(json.dumps({'読み': r, '正解': s, **outs}, ensure_ascii=False) + '\n')
+
+
+if __name__ == '__main__':
+    main()

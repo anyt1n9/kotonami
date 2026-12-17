@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+# 辞書は scripts/fetch_data.sh で取ってくる（ライセンスの全文 LICENSE・README.txt も一緒に来る）
+data/mozc/
+# 精度を測るための自分の文章の写しと結果（PC の中だけ）
+corpus/
+*.json
