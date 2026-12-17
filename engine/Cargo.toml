@@ -28,3 +28,7 @@ path = "src/bin/tune.rs"
 [[bin]]
 name = "kotonami-base"
 path = "src/bin/base.rs"
+
+[[bin]]
+name = "kotonami-try"
+path = "src/bin/try.rs"

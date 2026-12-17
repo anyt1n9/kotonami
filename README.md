@@ -15,7 +15,8 @@
 | `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方）を読む・書く |
 | `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換 |
 | `engine/src/eval.rs` | 精度を測る |
-| `engine/src/bin/` | `kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
+| `engine/src/romaji.rs` | ローマ字をひらがなに直す |
+| `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
 | `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
 | `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
@@ -27,6 +28,7 @@
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
 scripts/build_base.sh                 # 基礎の記録を作る（なくても動く。約 1.4GB を取ってきて約 8 分・メモリ約 8GB。作ったら元の文章は消す）
 cargo build --release
+./target/release/kotonami-try --learn 自分の文章のフォルダ   # 試し打ち（下）
 ./target/release/kotonami-demo
 ./target/release/kotonami-eval --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
 ./target/release/kotonami-tune --train 自分の文章1.md --dev 調整用の文章.md   # 試験の文章は渡さない
@@ -38,6 +40,31 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 `kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る）。メモリが足りないときは `THREADS=2 scripts/build_base.sh`（結果は同じ）。
 `kotonami-eval` には、句ごとの結果を書き出す `--examples 結果.jsonl`、強さを変える `--params '{"alpha": 4}'`、
 学習した記録を保存する `--save-model 学習.json` がある（保存の形は Python 版と同じで、どちらでも読める）。
+
+### 試し打ち（kotonami-try）
+
+まだ Windows の日本語入力としては使えないので、ターミナルで読みを打って変換を試す。
+
+```
+$ ./target/release/kotonami-try --learn ~/文章 --model 学習.json
+読み> kasawosasitearuku
+  → 傘をさして歩く
+    1 かさ　  【1.傘】 2.かさ 3.笠 4.カサ 5.嵩 6.毬
+    2 を　　  【1.を】 2.ヲ
+    3 さし　  【1.さし】 2.指し 3.差し 4.刺し 5.挿し 6.射し
+    4 て　　  【1.て】 2.手 3.照 4.輝 5.テ
+    5 あるく  【1.歩く】 2.あるく 3.アルク
+読み> 3-3          ← 3 つ目の区切りを 3 番目の候補（差し）にする
+読み>              ← Enter で確定（続けて次の読みを打っても確定する）
+```
+
+- 読みはローマ字（ふつうの日本語入力と同じ打ち方。`nn`・`n'` は ん、`xa`・`la` は小さい字、`-` は ー）かひらがなで打つ。
+  読みのあとに `?` をつけると予測変換を見る（`kansho?`）。
+- 候補のあとの（　）は、何で上がったか（頻度・直前の語・話題・文書に既出など。基礎の記録で上がったものは書かない）。
+- 確定した文章は、同じ段落の文脈になり、そこから打ちながら学ぶ（`--no-learn` で学ばない）。`:段落` で文脈を消す。
+- `--learn` に渡したファイル（フォルダなら中の .txt・.md）から先に学ぶ。`--model 学習.json` をつけると、その学習を読んで、
+  終わるとき（`:終わり`）と `:保存` で保存する。つけなければ、学習はどこにも保存しない。覚えた語は `:忘れる 表記` で消せる。
+- コマンドの一覧は `:help`。Python 版にはない（変換の中身は同じ）。
 
 使い方（コードから）：
 

@@ -6,6 +6,7 @@
 //! - [`user_model`]：あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す
 //! - [`engine`]：変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換
 //! - [`eval`]：精度を測る
+//! - [`romaji`]：ローマ字をひらがなに直す
 //!
 //! Python の試作（ime/）を、同じ計算のまま移したもの。設計は DESIGN.md。
 
@@ -15,6 +16,7 @@ pub mod dictionary;
 pub mod engine;
 pub mod eval;
 mod pytables;
+pub mod romaji;
 pub mod text;
 pub mod user_model;
 
