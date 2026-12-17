@@ -1,6 +1,7 @@
 //! kotonami の変換エンジン：自分の文章と、いま書いている文脈から、合う漢字を変換の一番上に出す。
 //!
 //! - [`dictionary`]：システム辞書（Mozc のオープンソース版）と、品詞どうしのつながりのコスト
+//! - [`base`]：基礎の記録（一般の文章から学んだ、多くの人の書き方）
 //! - [`analyze`]：文章を読みと表記に分ける（Sudachi）
 //! - [`user_model`]：あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す
 //! - [`engine`]：変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換
@@ -9,6 +10,7 @@
 //! Python の試作（ime/）を、同じ計算のまま移したもの。設計は DESIGN.md。
 
 pub mod analyze;
+pub mod base;
 pub mod dictionary;
 pub mod engine;
 pub mod eval;
@@ -26,6 +28,11 @@ pub fn data_dir() -> PathBuf {
 /// Mozc の辞書の置き場所。
 pub fn mozc_dir(data: &Path) -> PathBuf {
     data.join("mozc")
+}
+
+/// 基礎の記録（scripts/build_base.sh が作る）。
+pub fn base_file(data: &Path) -> PathBuf {
+    data.join("base").join("base.tsv")
 }
 
 /// SudachiDict core の辞書。

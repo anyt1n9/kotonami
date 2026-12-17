@@ -3,23 +3,25 @@
 学習に使っていない文章の各句（句読点・英数字で区切った日本語のまとまり）を、読みに戻してから変換し、
 元の表記と一致するかを数える。カーソルの前の文脈は、その文書の中で前にある文章（最大 300 字）。
 
-条件
-  A 辞書だけ
+条件（基礎の記録 data/base/base.tsv があれば、どの条件でも使う）
+  A 辞書だけ（基礎があれば 辞書＋基礎）
   B あなたの過去の文章から学習（頻度・直前の語・自分の辞書）
   C B ＋ 文脈（話題・文書内の繰り返し）
   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
 
-使い方：python evaluate.py --train a.md b.md --test c.md [--dev]
+使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB]
 """
 from __future__ import annotations
 
 import argparse
 import copy
 import json
+import os
 import sys
 import time
 
 from ime.analyze import Analyzer, has_kanji, sentences
+from ime.base import BaseModel
 from ime.dictionary import SystemDictionary
 from ime.engine import Context, Converter, Params
 from ime.user_model import UserModel, prev_marker
@@ -72,9 +74,22 @@ def iter_lines(text: str, analyzer: Analyzer):
         yield items, line
 
 
-def run(sysdict, analyzer, base_user, test_text, params, online, label, collect=None):
-    user = copy.deepcopy(base_user) if base_user else None
-    conv = Converter(sysdict, user, params)
+BASE_FILE = 'data/base/base.tsv'
+
+
+def load_base(path: str = '', no_base: bool = False):
+    """--base があればそれ、なければ data/base/base.tsv があれば読む。"""
+    if no_base:
+        return None
+    if path or os.path.exists(BASE_FILE):
+        return BaseModel.load(path or BASE_FILE)
+    return None
+
+
+def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None):
+    """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
+    user = copy.deepcopy(start) if start else None
+    conv = Converter(sysdict, user, params, base)
     n = exact = chars = errs = 0
     t0 = time.time()
     for items, line in iter_lines(test_text, analyzer):
@@ -101,10 +116,19 @@ def main() -> None:
     ap.add_argument('--test', required=True)
     ap.add_argument('--examples', default='')
     ap.add_argument('--params', default='{}')
+    ap.add_argument('--base', default='', help='基礎の記録（既定：data/base/base.tsv があればそれ）')
+    ap.add_argument('--no-base', action='store_true', help='基礎の記録を使わない')
+    ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC）')
     args = ap.parse_args()
 
     analyzer = Analyzer()
     sysdict = SystemDictionary('data/mozc')
+    base = load_base(args.base, args.no_base)
+    if base:
+        print(f'基礎の記録：読み {len(base.uni)}・直前の語との組 {len(base.bi)}・辞書にない名詞 '
+              f'{sum(len(v) for v in base.words.values())}', file=sys.stderr)
+    else:
+        print('基礎の記録：使わない', file=sys.stderr)
     user = UserModel()
     for path in args.train:
         with open(path, encoding='utf-8') as f:
@@ -116,12 +140,15 @@ def main() -> None:
     extra = json.loads(args.params)
     P = lambda **kw: Params(**{**extra, **kw})
     collect: dict = {}
-    rows = [
-        run(sysdict, analyzer, None, test_text, P(use_user=False, use_context=False), False, 'A 辞書だけ', collect),
-        run(sysdict, analyzer, user, test_text, P(use_context=False), False, 'B 過去の文章から学習', collect),
-        run(sysdict, analyzer, user, test_text, P(), False, 'C B＋文脈', collect),
-        run(sysdict, analyzer, user, test_text, P(), True, 'D C＋打ちながら学ぶ', collect),
+    # 条件：(印, 名前, あなたの記録, 変える値, 打ちながら学ぶ)
+    conds = [
+        ('A', 'A 辞書＋基礎' if base else 'A 辞書だけ', False, {'use_user': False, 'use_context': False}, False),
+        ('B', 'B 過去の文章から学習', True, {'use_context': False}, False),
+        ('C', 'C B＋文脈', True, {}, False),
+        ('D', 'D C＋打ちながら学ぶ', True, {}, True),
     ]
+    rows = [run(sysdict, analyzer, base, user if mine else None, test_text, P(**kv), online, label, collect)
+            for k, label, mine, kv, online in conds if k in args.conds]
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))
     if args.examples:

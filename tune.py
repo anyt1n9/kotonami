@@ -3,12 +3,13 @@
 python tune.py --train 学習用1.md 学習用2.md --dev 調整用.md
 
 試験に使う文章は、ここに渡さない（最後の試験の数字が、合わせ込みで良く見えないように）。
+基礎の記録は data/base/base.tsv があれば使う（--no-base で使わない）。
 2026-12-17 の既定の値は、自分の技術文書の約 7 割で学習し、残りで確かめて決めた（DESIGN.md）。
 """
 import argparse
 import json
 
-from evaluate import run
+from evaluate import load_base, run
 from ime.analyze import Analyzer
 from ime.dictionary import SystemDictionary
 from ime.engine import Params
@@ -29,9 +30,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--train', nargs='+', required=True)
     ap.add_argument('--dev', required=True)
+    ap.add_argument('--no-base', action='store_true')
     args = ap.parse_args()
 
     a, d, u = Analyzer(), SystemDictionary('data/mozc'), UserModel()
+    base = load_base(no_base=args.no_base)
     for p in args.train:
         with open(p, encoding='utf-8') as f:
             u.learn_text(f.read(), a, d)
@@ -41,7 +44,7 @@ def main():
     for k, vals in GRID.items():
         res = []
         for v in vals:
-            r = run(d, a, u, dev, Params(**{**best, k: v}), False, 'C')
+            r = run(d, a, base, u, dev, Params(**{**best, k: v}), False, 'C')
             res.append((r['完全一致'], r['文字の正解率'], v))
         res.sort(reverse=True)
         best[k] = res[0][2]

@@ -1,13 +1,15 @@
 //! あなたの文章で、変換の精度を測る。
 //!
 //! 条件
-//!   A 辞書だけ
+//!   A 辞書だけ（基礎の記録があれば「辞書＋基礎」）
 //!   B あなたの過去の文章から学習（頻度・直前の語・自分の辞書）
 //!   C B ＋ 文脈（話題・文書内の繰り返し）
 //!   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
 //!
 //! 使い方：kotonami-eval --train a.md b.md --test c.md [--examples 句ごとの結果.jsonl] [--params '{"alpha": 4}']
 //! 学習した記録を保存して見るときは --save-model 学習.json（Python の試作と同じ形）。
+//! 基礎の記録は data/base/base.tsv があれば使う（--base で別のファイル、--no-base で使わない）。
+//! 一部の条件だけ測るときは --conds AC など。
 
 use std::fs;
 use std::io::Write;
@@ -15,11 +17,12 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::Analyzer;
+use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::user_model::UserModel;
-use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
 
 struct Args {
     train: Vec<PathBuf>,
@@ -27,11 +30,15 @@ struct Args {
     examples: Option<PathBuf>,
     params: String,
     save_model: Option<PathBuf>,
+    base: Option<PathBuf>,
+    no_base: bool,
+    conds: String,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
-    let (mut test, mut examples, mut params, mut save_model) = (None, None, "{}".to_string(), None);
+    let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
+    let (mut no_base, mut conds) = (false, "ABCD".to_string());
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -48,10 +55,15 @@ fn parse_args() -> Result<Args> {
             "--save-model" => {
                 save_model = Some(PathBuf::from(it.next().context("--save-model のあとにファイルがありません")?))
             }
+            "--base" => base = Some(PathBuf::from(it.next().context("--base のあとにファイルがありません")?)),
+            "--no-base" => no_base = true,
+            "--conds" => conds = it.next().context("--conds のあとに条件（ABCD）がありません")?,
             other => bail!("知らない引数です：{other}"),
         }
     }
-    Ok(Args { train, test: test.context("--test が要ります")?, examples, params, save_model })
+    Ok(Args {
+        train, test: test.context("--test が要ります")?, examples, params, save_model, base, no_base, conds
+    })
 }
 
 fn main() -> Result<()> {
@@ -59,6 +71,27 @@ fn main() -> Result<()> {
     let data = data_dir();
     let sysdict = SystemDictionary::open(&mozc_dir(&data))?;
     let mut analyzer = Analyzer::open(&sudachi_dic(&data))?;
+    let base = match (&args.base, args.no_base) {
+        (_, true) => None,
+        (Some(p), _) => Some(BaseModel::open(p)?),
+        (None, _) => {
+            let p = base_file(&data);
+            if p.exists() {
+                Some(BaseModel::open(&p)?)
+            } else {
+                None
+            }
+        }
+    };
+    match &base {
+        Some(b) => eprintln!(
+            "基礎の記録：読み {}・直前の語との組 {}・辞書にない名詞 {}",
+            b.sizes().0,
+            b.sizes().1,
+            b.sizes().2
+        ),
+        None => eprintln!("基礎の記録：使わない"),
+    }
     let mut user = UserModel::new();
     for p in &args.train {
         let text = fs::read_to_string(p).with_context(|| format!("{} を読めません", p.display()))?;
@@ -81,39 +114,27 @@ fn main() -> Result<()> {
     let test = lines(&test_text, &mut analyzer);
     let mut collect = Collect::new();
     let c = &mut collect;
-    let rows = [
-        run(
-            &sysdict,
-            &mut analyzer,
-            None,
-            &test,
-            &with(serde_json::json!({"use_user": false, "use_context": false}))?,
+    // 条件：(印, 名前, あなたの記録, 変える値, 打ちながら学ぶ)
+    let conds = [
+        (
+            'A',
+            if base.is_some() { "A 辞書＋基礎" } else { "A 辞書だけ" },
             false,
-            "A 辞書だけ",
-            Some(c),
-        ),
-        run(
-            &sysdict,
-            &mut analyzer,
-            Some(&user),
-            &test,
-            &with(serde_json::json!({"use_context": false}))?,
+            serde_json::json!({"use_user": false, "use_context": false}),
             false,
-            "B 過去の文章から学習",
-            Some(c),
         ),
-        run(&sysdict, &mut analyzer, Some(&user), &test, &with(serde_json::json!({}))?, false, "C B＋文脈", Some(c)),
-        run(
-            &sysdict,
-            &mut analyzer,
-            Some(&user),
-            &test,
-            &with(serde_json::json!({}))?,
-            true,
-            "D C＋打ちながら学ぶ",
-            Some(c),
-        ),
+        ('B', "B 過去の文章から学習", true, serde_json::json!({"use_context": false}), false),
+        ('C', "C B＋文脈", true, serde_json::json!({}), false),
+        ('D', "D C＋打ちながら学ぶ", true, serde_json::json!({}), true),
     ];
+    let mut rows = Vec::new();
+    for (k, label, mine, kv, online) in conds {
+        if !args.conds.contains(k) {
+            continue;
+        }
+        let u = if mine { Some(&user) } else { None };
+        rows.push(run(&sysdict, &mut analyzer, base.as_ref(), u, &test, &with(kv)?, online, label, Some(c)));
+    }
     for row in &rows {
         println!("{}", serde_json::to_string(row)?);
     }

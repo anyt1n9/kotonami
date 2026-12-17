@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use anyhow::Result;
 use kotonami_engine::analyze::Analyzer;
+use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params};
 use kotonami_engine::user_model::{prev_marker, UserModel};
-use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
 
 /// 「あなたが前に書いた文章」の見本（この試作のために書いた短い文。demo.py と同じ）
 const PAST_WRITING: &str = "\
@@ -26,6 +27,11 @@ const PAST_WRITING: &str = "\
 仕事の資料をまとめて、会議の準備をした。
 明日は朝から雨らしい。傘を忘れないようにする。
 ";
+
+/// 基礎（一般の文章から学んだ記録）で変わる読みの見本（この試作のために書いた文。demo.py と同じ）。
+/// 最後の一つは悪くなる例：百科事典の文章では「で」のあとは「乾燥」が多い。
+const BASE_CASES: [&str; 4] =
+    ["がらすのさらにさらだをもる", "しょうでんりょくのせっけい", "あめがふってきた", "ほんをよんでかんそうをかく"];
 
 const CASES: [(&str, &str); 3] = [
     ("昨日はホールでピアノの演奏を", "かんしょうした"),
@@ -69,15 +75,38 @@ fn main() -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    println!("■ 学習なし（辞書だけ）");
-    let plain = Converter::new(&sysdict, None, Params::default());
+    let path = base_file(&data);
+    let t = Instant::now();
+    let base = if path.exists() { Some(BaseModel::open(&path)?) } else { None };
+    if let Some(b) = &base {
+        let (u, bi, w) = b.sizes();
+        println!(
+            "（基礎の記録 {u} 読み・直前の語との組 {bi}・辞書にない名詞 {w} を {:.2} 秒で読み込み）\n",
+            t.elapsed().as_secs_f64()
+        );
+        let dict_only = Converter::new(&sysdict, None, Params::default());
+        let with_base = Converter::new(&sysdict, None, Params::default()).with_base(base.as_ref());
+        println!("■ 基礎（一般の文章から学んだ記録）の効き目：辞書だけ → 辞書＋基礎");
+        for reading in BASE_CASES {
+            let a = dict_only.convert_text(reading, None, "<BOS>");
+            let b = with_base.convert_text(reading, None, "<BOS>");
+            println!("  {reading} → {a} → {b}");
+        }
+        println!("  （基礎は一般の文章の傾向なので、最後のように悪くなる読みもある。あなたの文章で学んだ読みでは、あなたの書き方が先に効く）");
+        println!();
+    } else {
+        println!("（基礎の記録がないので、辞書だけで変換します。作るときは scripts/build_base.sh）\n");
+    }
+
+    println!("{}", if base.is_some() { "■ 学習なし（辞書＋基礎）" } else { "■ 学習なし（辞書だけ）" });
+    let plain = Converter::new(&sysdict, None, Params::default()).with_base(base.as_ref());
     for (before, reading) in CASES {
         show(&plain, before, reading, &mut analyzer);
     }
 
     let mut user = UserModel::new();
     user.learn_text(PAST_WRITING, &mut analyzer, &sysdict);
-    let conv = Converter::new(&sysdict, Some(&user), Params::default());
+    let conv = Converter::new(&sysdict, Some(&user), Params::default()).with_base(base.as_ref());
     println!("\n■ あなたの過去の文章を学習したあと（文脈で選ぶ）");
     for (before, reading) in CASES {
         show(&conv, before, reading, &mut analyzer);

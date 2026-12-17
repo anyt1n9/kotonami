@@ -3,17 +3,19 @@
 //! kotonami-tune --train 学習用1.md 学習用2.md --dev 調整用.md
 //!
 //! 試験に使う文章は、ここに渡さない（最後の試験の数字が、合わせ込みで良く見えないように）。
+//! 基礎の記録は data/base/base.tsv があれば使う（--no-base で使わない）。
 
 use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::Analyzer;
+use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run};
 use kotonami_engine::user_model::UserModel;
-use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
 
 const GRID: [(&str, &[f64]); 7] = [
     ("alpha", &[2.0, 4.0, 8.0, 16.0]),
@@ -26,7 +28,7 @@ const GRID: [(&str, &[f64]); 7] = [
 ];
 
 fn main() -> Result<()> {
-    let (mut train, mut dev) = (Vec::new(), None);
+    let (mut train, mut dev, mut no_base) = (Vec::new(), None, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -36,6 +38,7 @@ fn main() -> Result<()> {
                 }
             }
             "--dev" => dev = Some(PathBuf::from(it.next().context("--dev のあとにファイルがありません")?)),
+            "--no-base" => no_base = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -47,6 +50,8 @@ fn main() -> Result<()> {
     let data = data_dir();
     let sysdict = SystemDictionary::open(&mozc_dir(&data))?;
     let mut analyzer = Analyzer::open(&sudachi_dic(&data))?;
+    let path = base_file(&data);
+    let base = if !no_base && path.exists() { Some(BaseModel::open(&path)?) } else { None };
     let mut user = UserModel::new();
     for p in &train {
         user.learn_text(&fs::read_to_string(p)?, &mut analyzer, &sysdict);
@@ -59,7 +64,7 @@ fn main() -> Result<()> {
             let mut m = best.clone();
             m.insert(k.into(), serde_json::json!(v));
             let p: Params = serde_json::from_value(serde_json::Value::Object(m))?;
-            let r = run(&sysdict, &mut analyzer, Some(&user), &dev, &p, false, "C", None);
+            let r = run(&sysdict, &mut analyzer, base.as_ref(), Some(&user), &dev, &p, false, "C", None);
             res.push((r.exact_pct, r.char_pct, v));
         }
         // 完全一致、文字の正解率、値の大きい順（tune.py と同じ）

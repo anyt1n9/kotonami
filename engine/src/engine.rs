@@ -6,7 +6,8 @@
 //!   「あなたがひらがなで書く語」を足すことと、よく使う内容語を少し上げることにだけ使う。
 //! 2 段目：区切った語ごとに候補を並べ直す
 //!   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
-//!   あなたの記録で順に更新する。
+//!   基礎の記録（一般の文章から学んだもの。base.rs）で少し直してから、あなたの記録で順に更新する。
+//!   - 基礎（base）      : 多くの人の書き方。読みごとの頻度と、直前の語のあとの頻度。あなたの記録がない所だけ
 //!   - 表記（notation）  : 同じ語をかなと漢字のどちらで書いてきたか（語の芯ごと。活用形・複合語をまたいで効く）
 //!   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
 //!   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
@@ -24,9 +25,10 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::analyze::{Analyzer, Cls, Unit};
+use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
 use crate::text::{has_kanji, last_chars, sentences, stem, to_kata, word_key};
-use crate::user_model::{Counts, PairRef, SurfClsRef, UserModel};
+use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -83,8 +85,20 @@ pub struct Params {
     pub seg_cap: f64,
     /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     pub margin: f64,
+    /// 基礎（一般の文章から学んだ記録）：頻度をどれだけ信じないか（大きいほど辞書寄り）
+    pub base_alpha: f64,
+    /// 基礎：直前の語のあとの頻度について、同上
+    pub base_beta: f64,
+    /// 基礎：頻度で数える回数の上限（よく出た語でも、辞書の分を残す）
+    pub base_cap: f64,
+    /// 基礎：直前の語のあとの頻度で数える回数の上限
+    pub base_cap_bi: f64,
+    /// 基礎：システム辞書にない名詞のコスト（よく出た語ほど base_word_w × log(回数) だけ下げる）
+    pub base_word_cost: f64,
+    pub base_word_w: f64,
     pub use_user: bool,
     pub use_context: bool,
+    pub use_base: bool,
 }
 
 impl Default for Params {
@@ -104,8 +118,15 @@ impl Default for Params {
             seg_w: 300.0,
             seg_cap: 1500.0,
             margin: 3000.0,
+            base_alpha: 200.0,
+            base_beta: 50.0,
+            base_cap: 20.0,
+            base_cap_bi: 40.0,
+            base_word_cost: 9000.0,
+            base_word_w: 500.0,
             use_user: true,
             use_context: true,
+            use_base: true,
         }
     }
 }
@@ -177,6 +198,8 @@ struct Scorer<'a> {
     p: &'a Params,
     /// 個人の頻度などに使う記録（use_user が false なら None）
     user: Option<&'a UserModel>,
+    /// 基礎の記録（use_base が false なら None）
+    base: Option<&'a BaseModel>,
     /// 話題に使う記録（文脈があるときの、変換器の記録）
     model: Option<&'a UserModel>,
     ctx: Option<&'a Context>,
@@ -193,6 +216,7 @@ impl<'a> Scorer<'a> {
             sys: conv.sys,
             p,
             user,
+            base: if p.use_base { conv.base } else { None },
             model: conv.user,
             ctx,
             topic_cache: HashMap::new(),
@@ -209,6 +233,18 @@ impl<'a> Scorer<'a> {
             .lookup(r)
             .map(|e| Ent { surface: Cow::Borrowed(e.surface), lid: e.lid, rid: e.rid, cost: e.cost as f64 })
             .collect();
+        if let Some(words) = self.base.and_then(|b| b.words(r)) {
+            // 一般の文章によく出る、システム辞書にない名詞（省電力など）。よく出た語ほどコストを下げる
+            let mut have: HashSet<&str> = ents.iter().map(|e| e.surface.as_ref()).collect();
+            let mut add = Vec::new();
+            for (s, n) in words.iter() {
+                if have.insert(s) {
+                    let cost = self.p.base_word_cost - self.p.base_word_w * (n as f64).ln();
+                    add.push(Ent { surface: Cow::Borrowed(s), lid: sys.noun_id, rid: sys.noun_id, cost });
+                }
+            }
+            ents.extend(add);
+        }
         if let Some(user) = self.user {
             let mut have: HashSet<String> = ents.iter().map(|e| e.surface.to_string()).collect();
             // あなたがこの読みで選んできた表記で、辞書にないもの（ひらがな書きの「すべて」など）。
@@ -385,38 +421,68 @@ impl<'a> Scorer<'a> {
             scored.values().enumerate().filter(|(_, v)| v.0 - m <= self.p.margin).map(|(i, _)| i).collect();
         let mut why: Vec<Vec<String>> = vec![Vec::new(); scored.len()];
 
-        let update = |p: &mut Vec<f64>, why: &mut Vec<Vec<String>>, counts: &Counts, strength: f64, label: &str| {
+        // 回数 counts（表記と分類 → 回数）で確率を更新する。回数の合計が cap を超えたら cap に縮めて数える。
+        // label が空なら理由に出さない
+        let update = |p: &mut Vec<f64>,
+                      why: &mut Vec<Vec<String>>,
+                      counts: &dyn Fn(&str, Cls) -> u32,
+                      strength: f64,
+                      cap: f64,
+                      label: &str| {
             let count = |i: usize| {
                 let (s, v) = scored.get_index(i).unwrap();
-                counts.get(&SurfClsRef(s, v.2)).copied().unwrap_or(0)
+                counts(s, v.2)
             };
             let ct: u64 = elig.iter().map(|&i| count(i) as u64).sum();
             if ct == 0 {
                 return;
             }
+            let over = ct as f64 > cap;
+            let (k, ctf) = if over { (cap / ct as f64, cap) } else { (1.0, ct as f64) };
             let mass = py_sum(elig.iter().map(|&i| p[i]));
             let q: Vec<f64> = elig.iter().map(|&i| p[i] / mass).collect();
             for (j, &i) in elig.iter().enumerate() {
                 let n = count(i);
-                p[i] = mass * (n as f64 + strength * q[j]) / (ct as f64 + strength);
-                if n != 0 {
+                let nf = if over { n as f64 * k } else { n as f64 };
+                p[i] = mass * (nf + strength * q[j]) / (ctf + strength);
+                if n != 0 && !label.is_empty() {
                     why[i].push(if label == "話題" { label.to_string() } else { format!("{label} {n}") });
                 }
             }
         };
 
+        if let Some(base) = self.base {
+            // 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
+            // あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
+            // 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）
+            let mine = self.user;
+            if !mine.is_some_and(|m| m.uni.get(r).is_some_and(|u| !u.is_empty())) {
+                if let Some(c) = base.uni(r) {
+                    update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_alpha, self.p.base_cap, "");
+                }
+            }
+            let has_bi = mine.is_some_and(|m| m.bi.get(&PairRef(prev_surface, r)).is_some_and(|b| !b.is_empty()));
+            if !prev_surface.is_empty() && prev_surface != BOS && !has_bi {
+                if let Some(c) = base.bi(prev_surface, r) {
+                    update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_beta, self.p.base_cap_bi, "");
+                }
+            }
+        }
         if let Some(user) = self.user {
             // 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
             self.notation(user, r, scored, &elig, &mut p, &mut why);
+            let inf = f64::INFINITY;
             if let Some(u) = user.uni.get(r) {
                 if !u.is_empty() {
-                    update(&mut p, &mut why, u, self.p.alpha, "頻度");
+                    let c = |s: &str, cls| u.get(&SurfClsRef(s, cls)).copied().unwrap_or(0);
+                    update(&mut p, &mut why, &c, self.p.alpha, inf, "頻度");
                 }
             }
             if !prev_surface.is_empty() {
                 if let Some(b) = user.bi.get(&PairRef(prev_surface, r)) {
                     if !b.is_empty() {
-                        update(&mut p, &mut why, b, self.p.beta, &format!("「{prev_surface}」のあと"));
+                        let c = |s: &str, cls| b.get(&SurfClsRef(s, cls)).copied().unwrap_or(0);
+                        update(&mut p, &mut why, &c, self.p.beta, inf, &format!("「{prev_surface}」のあと"));
                     }
                 }
             }
@@ -480,12 +546,20 @@ struct Node {
 pub struct Converter<'a> {
     pub sys: &'a SystemDictionary,
     pub user: Option<&'a UserModel>,
+    /// 基礎の記録（一般の文章から学んだもの）
+    pub base: Option<&'a BaseModel>,
     pub params: Params,
 }
 
 impl<'a> Converter<'a> {
     pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
-        Converter { sys, user, params }
+        Converter { sys, user, base: None, params }
+    }
+
+    /// 基礎の記録（一般の文章から学んだもの）を使う。
+    pub fn with_base(mut self, base: Option<&'a BaseModel>) -> Converter<'a> {
+        self.base = base;
+        self
     }
 
     // ---- 変換 ---------------------------------------------------------

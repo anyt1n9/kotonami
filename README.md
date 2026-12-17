@@ -12,16 +12,19 @@
 | `engine/src/dictionary.rs` | システム辞書（Mozc のオープンソース版、約 128 万語）と、品詞どうしのつながりのコスト |
 | `engine/src/analyze.rs` | 文章を読み（打つときのひらがな）と表記に分ける（Sudachi） |
 | `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・かなと漢字の書き分け・話題・自分の辞書）。保存・消す |
+| `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方）を読む・書く |
 | `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換 |
 | `engine/src/eval.rs` | 精度を測る |
-| `engine/src/bin/` | `kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる） |
-| `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身） |
+| `engine/src/bin/` | `kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
+| `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
+| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
 
 ## 動かし方（Rust 版）
 
 ```bash
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
+scripts/build_base.sh                 # 基礎の記録を作る（なくても動く。約 540MB を取ってきて約 4 分・メモリ約 6GB。作ったら元の文章は消す）
 cargo build --release
 ./target/release/kotonami-demo
 ./target/release/kotonami-eval --train 自分の文章1.md 自分の文章2.txt --test 学習に使っていない文章.md
@@ -30,6 +33,8 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 ```
 
 辞書の置き場所は `data/`（変えるときは環境変数 `KOTONAMI_DATA`）。
+基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
+`kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る）。メモリが足りないときは `THREADS=2 scripts/build_base.sh`（結果は同じ）。
 `kotonami-eval` には、句ごとの結果を書き出す `--examples 結果.jsonl`、強さを変える `--params '{"alpha": 4}'`、
 学習した記録を保存する `--save-model 学習.json` がある（保存の形は Python 版と同じで、どちらでも読める）。
 
@@ -37,6 +42,7 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 
 ```rust
 use kotonami_engine::analyze::Analyzer;
+use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params};
 use kotonami_engine::user_model::{prev_marker, UserModel};
@@ -45,7 +51,8 @@ let sys = SystemDictionary::open("data/mozc".as_ref())?;
 let mut an = Analyzer::open("data/sudachi/system.dic".as_ref())?;
 let mut user = UserModel::new();
 user.learn_text(&std::fs::read_to_string("自分の文章.txt")?, &mut an, &sys); // 自分の文章から学ぶ
-let conv = Converter::new(&sys, Some(&user), Params::default());
+let base = BaseModel::open("data/base/base.tsv".as_ref()).ok();                // 基礎の記録（なければ None）
+let conv = Converter::new(&sys, Some(&user), Params::default()).with_base(base.as_ref());
 let before = "水槽の熱帯魚を";                                                  // カーソルの前の文章
 let ctx = Context::from_text(before, &mut an, 300);
 let segs = conv.convert("かんしょうした", Some(&ctx), 8, prev_marker(before));
@@ -63,6 +70,8 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 .venv/bin/python tune.py --train 自分の文章1.md --dev 調整用の文章.md
 ```
 
+基礎の記録は、Rust 版の `scripts/build_base.sh` で作った `data/base/base.tsv` があれば読む（Python 版では作らない）。
+
 ## Rust 版と Python 版の確かめ（2026-12-17）
 
 同じ辞書の版（Mozc・SudachiDict を `fetch_data.sh` と `requirements.txt` で固定）で、自分の技術文書を使って比べた。
@@ -73,6 +82,8 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 変換の結果（試験 484 句・調整用 786 句 × 4 条件） | すべて同じ |
 | 変換の候補（上位 5 つ・上がった理由・点数）と予測変換（573 句） | 点数の最後の桁まで同じ |
 | 強さの調整（tune） | 同じ |
+| 基礎の記録つきの変換の結果（調整用 849 句・試験 573 句 × 4 条件、一般の文章 8,955 句） | すべて同じ |
+| 基礎の記録つきの候補・理由・点数と予測変換（調整用 849 句。学習ありとなしの両方） | 点数の最後の桁まで同じ |
 
 同じになるように合わせた所：
 
@@ -88,6 +99,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 辞書を読んで見本を動かす | 0.8 秒・最大 183MB | 1.7 秒・最大 653MB（2 回目から。初回は写しを作る） |
 | 1 句の変換 | 0.1〜0.3 ミリ秒 | 1〜3 ミリ秒 |
 | 強さの調整（26 通り） | 24 秒 | 72 秒 |
+| 基礎の記録を読む（42MB） | +1.2 秒・+107MB（見本全体で 2.0 秒・最大 291MB） | +5.5 秒・+442MB（見本全体で 7.8 秒・最大 1,095MB） |
 
 ## ライセンス
 
@@ -95,6 +107,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 |---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト（`scripts/fetch_data.sh` で取ってくる。リポジトリには入れない） | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン）。全文は取ってきた `data/mozc/LICENSE`・`README.txt` |
 | SudachiDict core（同じく取ってくる） | Apache-2.0。全文は `data/sudachi/LICENSE-2.0.txt` |
+| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b` を添えて CC BY-SA 3.0 で |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 

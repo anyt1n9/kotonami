@@ -272,6 +272,60 @@ impl UserModel {
         }
     }
 
+    /// ほかの記録を足し合わせる（並びは、こちらにあった順のあとに、あちらで初めて出た順）。
+    pub fn merge(&mut self, other: UserModel) {
+        fn add<K: Hash + Eq>(to: &mut IndexMap<K, u32>, from: IndexMap<K, u32>) {
+            for (k, n) in from {
+                *to.entry(k).or_insert(0) += n;
+            }
+        }
+        for (r, c) in other.uni {
+            add(self.uni.entry(r).or_default(), c);
+        }
+        for (k, c) in other.bi {
+            add(self.bi.entry(k).or_default(), c);
+        }
+        for (r, c) in other.words {
+            add(self.words.entry(r).or_default(), c);
+        }
+        add(&mut self.key_count, other.key_count);
+        for (k, c) in other.cooc {
+            add(self.cooc.entry(k).or_default(), c);
+        }
+        self.n_units += other.n_units;
+        for (k, (a, b)) in other.notation {
+            let e = self.notation.entry(k).or_insert((0, 0));
+            e.0 += a;
+            e.1 += b;
+        }
+        for (r, (a, b)) in other.kana {
+            let e = self.kana.entry(r).or_insert((0, 0));
+            e.0 += a;
+            e.1 += b;
+        }
+    }
+
+    /// min 回より少ない記録を消し、話題の記録をなくす（一般の文章から作る基礎の記録を小さくする）。
+    pub fn prune(&mut self, min: u32) {
+        for c in self.uni.values_mut() {
+            c.retain(|_, n| *n >= min);
+        }
+        self.uni.retain(|_, c| !c.is_empty());
+        for c in self.bi.values_mut() {
+            c.retain(|_, n| *n >= min);
+        }
+        self.bi.retain(|_, c| !c.is_empty());
+        for c in self.words.values_mut() {
+            c.retain(|_, n| *n >= min);
+        }
+        self.words.retain(|_, c| !c.is_empty());
+        self.notation.retain(|_, v| v.0 + v.1 >= min);
+        self.kana.retain(|_, v| v.0 + v.1 >= min);
+        self.key_count.clear();
+        self.cooc.clear();
+        self.n_units = 0;
+    }
+
     // ---- 使う ---------------------------------------------------------
 
     /// 自分の辞書に足した語（読み → 表記ごとの回数）。
@@ -451,6 +505,27 @@ mod tests {
         assert!(m.bi.is_empty());
         assert!(!m.key_count.contains_key("観賞"));
         assert!(!m.cooc["熱帯魚"].contains_key("観賞"));
+    }
+
+    #[test]
+    fn merge_and_prune() {
+        let mut a = UserModel::new();
+        bump(entry(&mut a.uni, "しよう"), "仕様", Cls::N);
+        let mut b = UserModel::new();
+        for _ in 0..2 {
+            bump(entry(&mut b.uni, "しよう"), "使用", Cls::N);
+            bump(entry(&mut b.uni, "しよう"), "仕様", Cls::N);
+        }
+        bump(entry(&mut b.uni, "かんしょう"), "観賞", Cls::N);
+        a.merge(b);
+        // 並びは、こちらにあった順のあとに、あちらで初めて出た順
+        assert_eq!(a.uni.keys().collect::<Vec<_>>(), ["しよう", "かんしょう"]);
+        let c: Vec<_> = a.uni["しよう"].iter().map(|(k, n)| (k.0.as_str(), *n)).collect();
+        assert_eq!(c, [("仕様", 3), ("使用", 2)]);
+        a.prune(3);
+        let c: Vec<_> = a.uni["しよう"].iter().map(|(k, n)| (k.0.as_str(), *n)).collect();
+        assert_eq!(c, [("仕様", 3)]);
+        assert!(!a.uni.contains_key("かんしょう"));
     }
 
     fn tok(surface: &str, reading: &str, lemma: &str, base: &str) -> Token {

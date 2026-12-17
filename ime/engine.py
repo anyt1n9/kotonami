@@ -6,7 +6,9 @@
   「あなたがひらがなで書く語」を足すことにだけ使う。
 2 段目：区切った語ごとに候補を並べ直す
   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
-  あなたの記録で順に更新する。
+  基礎の記録（一般の文章から学んだもの。弱く・回数に上限をつけて）、あなたの記録の順に更新する。
+  - 基礎（base）      : 読みごとの表記・直前の語ごとの表記を、多くの人の書き方で少しだけ直す。
+                        あなたの記録がある所では使わない。辞書にない名詞（省電力など）も足す
   - 表記（notation）  : 同じ語をかなと漢字のどちらで書いてきたか（語の芯ごと。活用形・複合語をまたいで効く）
   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
@@ -27,6 +29,7 @@ from typing import Optional
 import numpy as np
 
 from .analyze import Analyzer, has_kanji, sentences, stem, word_key
+from .base import BaseModel
 from .dictionary import SystemDictionary
 from .user_model import BOS, UserModel
 
@@ -50,8 +53,15 @@ class Params:
     seg_w: float = 300.0       # 1 段目：よく使う内容語を上げる強さ（× log(1+回数)）
     seg_cap: float = 1500.0    # 1 段目：上げる幅の上限
     margin: float = 3000.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
+    base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
+    base_beta: float = 50.0    # 基礎の直前の語：同上
+    base_cap: float = 20.0     # 基礎の頻度：回数の合計をここまでに縮めて数える（何万回出た語でも効き目に上限）
+    base_cap_bi: float = 40.0  # 基礎の直前の語：同上
+    base_word_cost: float = 9000.0  # 基礎の辞書にない名詞のコスト（から base_word_w × log 回数 を引く）
+    base_word_w: float = 500.0
     use_user: bool = True
     use_context: bool = True
+    use_base: bool = True
 
 
 @dataclass
@@ -97,6 +107,7 @@ class _Scorer:
         self.c = conv
         self.p = conv.params
         self.user = conv.user if self.p.use_user else None
+        self.base = conv.base if self.p.use_base else None
         self.ctx = ctx if (ctx and self.p.use_context and conv.user) else None
         self._topic: dict[str, float] = {}
         self._ents: dict[str, list] = {}
@@ -105,6 +116,15 @@ class _Scorer:
         if r in self._ents:
             return self._ents[r]
         ents = list(self.c.sys.lookup(r))
+        words = self.base.words.get(r) if self.base else None
+        if words:
+            # 一般の文章によく出る、システム辞書にない名詞（省電力など）。よく出た語ほどコストを下げる
+            have = {e[0] for e in ents}
+            nid = self.c.sys.noun_id
+            for s, n in words:
+                if s not in have:
+                    ents.append((s, nid, nid, self.p.base_word_cost - self.p.base_word_w * math.log(n)))
+                    have.add(s)
         if self.user:
             have = {e[0] for e in ents}
             # あなたがこの読みで選んできた表記で、辞書にないもの（ひらがな書きの「すべて」など）。
@@ -226,27 +246,45 @@ class _Scorer:
         elig = [s for s, v in scored.items() if v[0] - m <= self.p.margin]
         why = {s: [] for s in scored}
 
-        def update(counts, strength, label):
-            ct = sum(counts.get((s, scored[s][2]), 0) for s in elig)
+        def update(count, strength, cap, label):
+            """count(表記, 分類) → 回数 で確率を更新する。回数の合計が cap を超えたら cap に縮めて数える。label が空なら理由に出さない。"""
+            ct = sum(count(s, scored[s][2]) for s in elig)
             if not ct:
                 return
+            over = ct > cap
+            k, ctf = (cap / ct, cap) if over else (1.0, ct)
             mass = sum(p[s] for s in elig)
             q = {s: p[s] / mass for s in elig}
             for s in elig:
-                n = counts.get((s, scored[s][2]), 0)
-                p[s] = mass * (n + strength * q[s]) / (ct + strength)
-                if n:
+                n = count(s, scored[s][2])
+                nf = n * k if over else n
+                p[s] = mass * (nf + strength * q[s]) / (ctf + strength)
+                if n and label:
                     why[s].append(label if label == '話題' else f'{label} {n}')
 
+        if self.base:
+            # 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
+            # あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
+            # 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）
+            cnt = BaseModel.count
+            if not (self.user and self.user.uni.get(r)):
+                c = self.base.uni.get(r)
+                if c:
+                    update(lambda s, cls: cnt(c, s, cls), self.p.base_alpha, self.p.base_cap, '')
+            has_bi = bool(self.user and self.user.bi.get((prev_surface, r)))
+            if prev_surface and prev_surface != BOS and not has_bi:
+                c = self.base.bi.get((prev_surface, r))
+                if c:
+                    update(lambda s, cls: cnt(c, s, cls), self.p.base_beta, self.p.base_cap_bi, '')
         if self.user:
             # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
             self.notation(r, scored, elig, p, why)
             u = self.user.uni.get(r)
             if u:
-                update(u, self.p.alpha, '頻度')
+                update(lambda s, cls: u.get((s, cls), 0), self.p.alpha, math.inf, '頻度')
             b = self.user.bi.get((prev_surface, r)) if prev_surface else None
             if b:
-                update(b, self.p.beta, f'「{prev_surface}」のあと')
+                update(lambda s, cls: b.get((s, cls), 0), self.p.beta, math.inf, f'「{prev_surface}」のあと')
         keyed = {}
         if self.ctx:
             keyed = {s: word_key(s) for s in elig}
@@ -277,10 +315,11 @@ class _Scorer:
 
 class Converter:
     def __init__(self, sysdict: SystemDictionary, user: Optional[UserModel] = None,
-                 params: Optional[Params] = None) -> None:
+                 params: Optional[Params] = None, base: Optional[BaseModel] = None) -> None:
         self.sys = sysdict
         self.user = user
         self.params = params or Params()
+        self.base = base
 
     # ---- 変換 ---------------------------------------------------------
     def convert(self, reading: str, ctx: Optional[Context] = None, n_candidates: int = 8,

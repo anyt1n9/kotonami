@@ -2,9 +2,11 @@
 
 python demo.py
 """
+import os
 import time
 
 from ime.analyze import Analyzer
+from ime.base import BaseModel
 from ime.dictionary import SystemDictionary
 from ime.engine import Context, Converter
 from ime.user_model import UserModel, prev_marker
@@ -24,6 +26,15 @@ PAST_WRITING = """\
 仕事の資料をまとめて、会議の準備をした。
 明日は朝から雨らしい。傘を忘れないようにする。
 """
+
+# 基礎（一般の文章から学んだ記録）で変わる読みの見本（この試作のために書いた文。Rust の demo と同じ）。
+# 最後の一つは悪くなる例：百科事典の文章では「で」のあとは「乾燥」が多い。
+BASE_CASES = [
+    'がらすのさらにさらだをもる',
+    'しょうでんりょくのせっけい',
+    'あめがふってきた',
+    'ほんをよんでかんそうをかく',
+]
 
 CASES = [
     ('昨日はホールでピアノの演奏を', 'かんしょうした'),
@@ -49,14 +60,28 @@ def main():
     analyzer = Analyzer()
     sysdict = SystemDictionary('data/mozc')
 
-    print('■ 学習なし（辞書だけ）')
-    plain = Converter(sysdict)
+    base = None
+    if os.path.exists('data/base/base.tsv'):
+        t = time.perf_counter()
+        base = BaseModel.load('data/base/base.tsv')
+        print(f'（基礎の記録 {len(base.uni)} 読み・直前の語との組 {len(base.bi)}・辞書にない名詞 '
+              f'{sum(len(v) for v in base.words.values())} を {time.perf_counter() - t:.2f} 秒で読み込み）\n')
+        dict_only, with_base = Converter(sysdict), Converter(sysdict, base=base)
+        print('■ 基礎（一般の文章から学んだ記録）の効き目：辞書だけ → 辞書＋基礎')
+        for reading in BASE_CASES:
+            print(f'  {reading} → {dict_only.convert_text(reading)} → {with_base.convert_text(reading)}')
+        print('  （基礎は一般の文章の傾向なので、最後のように悪くなる読みもある。あなたの文章で学んだ読みでは、あなたの書き方が先に効く）\n')
+    else:
+        print('（基礎の記録がないので、辞書だけで変換します。作るときは scripts/build_base.sh）\n')
+
+    print('■ 学習なし（辞書＋基礎）' if base else '■ 学習なし（辞書だけ）')
+    plain = Converter(sysdict, base=base)
     for before, reading in CASES:
         show(plain, before, reading, analyzer)
 
     user = UserModel()
     user.learn_text(PAST_WRITING, analyzer, sysdict)
-    conv = Converter(sysdict, user)
+    conv = Converter(sysdict, user, base=base)
     print('\n■ あなたの過去の文章を学習したあと（文脈で選ぶ）')
     for before, reading in CASES:
         show(conv, before, reading, analyzer)

@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 use crate::analyze::{Analyzer, Token, Unit};
+use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
 use crate::engine::{Context, Converter, Params};
 use crate::text::{has_kanji, last_chars, sentences, splitlines};
@@ -121,23 +122,25 @@ pub fn py_round(x: f64, nd: usize) -> f64 {
 pub type Collect = IndexMap<(String, String), IndexMap<String, String>>;
 
 /// 1 つの条件で、すべての句を変換して数える。online なら 1 行打ち終わるたびにその行を覚える。
+/// base は基礎の記録、start はあなたの記録（変換の前に学んだもの。打ちながら学ぶときは、この写しに足していく）。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     sysdict: &SystemDictionary,
     analyzer: &mut Analyzer,
-    base_user: Option<&UserModel>,
+    base: Option<&BaseModel>,
+    start: Option<&UserModel>,
     test: &[(Vec<Item>, String)],
     params: &Params,
     online: bool,
     label: &str,
     mut collect: Option<&mut Collect>,
 ) -> Row {
-    let mut user = base_user.cloned();
+    let mut user = start.cloned();
     let (mut n, mut exact, mut chars, mut errs) = (0usize, 0usize, 0usize, 0usize);
     let t0 = Instant::now();
     for (items, line) in test {
         {
-            let conv = Converter::new(sysdict, user.as_ref(), params.clone());
+            let conv = Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base);
             for it in items {
                 let ctx = if params.use_context && user.is_some() {
                     Some(Context::from_text(&it.context, analyzer, params.context_chars))
