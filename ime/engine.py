@@ -7,8 +7,8 @@
 2 段目：区切った語ごとに候補を並べ直す
   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
   基礎の記録（一般の文章から学んだもの。弱く・回数に上限をつけて）、あなたの記録の順に更新する。
-  - 基礎（base）      : 読みごとの表記・直前の語ごとの表記を、多くの人の書き方で少しだけ直す。
-                        あなたの記録がある所では使わない。辞書にない名詞（省電力など）も足す
+  - 基礎（base）      : 読みごとの表記・直前の語ごとの表記（直前が助詞なら、その前の内容語との組も）を、
+                        多くの人の書き方で少しだけ直す。あなたの記録がある所では使わない。辞書にない名詞（省電力など）も足す
   - 表記（notation）  : 同じ語をかなと漢字のどちらで書いてきたか（語の芯ごと。活用形・複合語をまたいで効く）
   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
@@ -31,7 +31,7 @@ import numpy as np
 from .analyze import Analyzer, has_kanji, sentences, stem, word_key
 from .base import BaseModel
 from .dictionary import SystemDictionary
-from .user_model import BOS, UserModel
+from .user_model import BOS, NUM, UserModel
 
 CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
 
@@ -59,6 +59,8 @@ class Params:
     base_cap_bi: float = 40.0  # 基礎の直前の語：同上
     base_word_cost: float = 9000.0  # 基礎の辞書にない名詞のコスト（から base_word_w × log 回数 を引く）
     base_word_w: float = 500.0
+    base_tri: float = 50.0     # 基礎：直前の語が助詞のとき、その前の内容語と助詞のあとの頻度について、base_beta と同じ
+    base_cap_tri: float = 40.0  # 同上の回数の上限
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
@@ -232,8 +234,9 @@ class _Scorer:
         if kana_n:
             why[r].append(f'かな書き {kana_n}')
 
-    def rerank(self, r: str, scored: dict, prev_surface: str) -> list[Candidate]:
+    def rerank(self, r: str, scored: dict, prev_surface: str, prev2: str = '') -> list[Candidate]:
         """scored：表記 → (その位置での辞書のコスト, 右 ID, 品詞の分類)。確率を順に更新して並べ直す。
+        prev2 は、直前の語が助詞のときだけ、その前の語（ほかは空）。
 
         学習を効かせるのは、その位置で辞書のコストが最良から margin 以内の候補（elig）だけ。
         品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
@@ -265,7 +268,9 @@ class _Scorer:
         if self.base:
             # 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
             # あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
-            # 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）
+            # 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）。
+            # 直前の語が助詞なら、その前の内容語と助詞のあとの記録を重ねる（「を」のあとだけでは とる は「取る」が多いが、
+            # 「写真を」のあとなら「撮る」、のように。直前の語の記録の代わりにすると、回数の少ない記録で強い記録を薄めてしまう）
             cnt = BaseModel.count
             if not (self.user and self.user.uni.get(r)):
                 c = self.base.uni.get(r)
@@ -276,6 +281,9 @@ class _Scorer:
                 c = self.base.bi.get((prev_surface, r))
                 if c:
                     update(lambda s, cls: cnt(c, s, cls), self.p.base_beta, self.p.base_cap_bi, '')
+                c = self.base.tri.get((prev2, prev_surface, r)) if prev2 else None
+                if c:
+                    update(lambda s, cls: cnt(c, s, cls), self.p.base_tri, self.p.base_cap_tri, '')
         if self.user:
             # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
             self.notation(r, scored, elig, p, why)
@@ -328,12 +336,12 @@ class Converter:
         sc = _Scorer(self, ctx)
         path, rd, lid = self._segment(sc, reading)
         segs = []
-        prev_rid, prev_surface = 0, prev
+        prev_rid, prev_surface, prev2 = 0, prev, ''   # 直前の語と、その前の語（はじめは無い）
         for k, nd in enumerate(path):
             next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
-            cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, next_lid)
+            cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, prev2, next_lid)
             segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
-            prev_rid, prev_surface = cands[0].rid, cands[0].surface
+            prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
         return segs
 
     def _segment(self, sc: _Scorer, reading: str):
@@ -380,7 +388,7 @@ class Converter:
         path.reverse()
         return path, rd, lid
 
-    def _candidates(self, sc: _Scorer, r: str, prev_rid: int, prev_surface: str,
+    def _candidates(self, sc: _Scorer, r: str, prev_rid: int, prev_surface: str, prev2: str,
                     next_lid: int) -> list[Candidate]:
         """2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。"""
         conn = self.sys.conn
@@ -396,7 +404,9 @@ class Converter:
         kata = ''.join(chr(ord(ch) + 0x60) if 'ぁ' <= ch <= 'ゖ' else ch for ch in r)
         for s in (r, kata):  # ひらがな・カタカナはいつも候補に
             scored.setdefault(s, (worst + 1000.0, nid, 'N'))
-        return sc.rerank(r, scored, prev_surface)
+        # 直前の語が助詞なら、その前の語も見る（基礎の記録）。文の頭・数字の印は語ではないので見ない
+        p_word = self.sys.cls[prev_rid] == 'P' and prev2 not in (BOS, NUM)
+        return sc.rerank(r, scored, prev_surface, prev2 if p_word else '')
 
     def convert_text(self, reading: str, ctx: Optional[Context] = None, prev: str = BOS) -> str:
         return ''.join(s.surface for s in self.convert(reading, ctx, n_candidates=1, prev=prev))

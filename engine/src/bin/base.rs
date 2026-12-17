@@ -2,14 +2,15 @@
 //!
 //! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4] 文章 …
 //! 文章は、1 行 1 段落のテキストか、Wiki-40B の TFRecord（名前に .tfrecord を含むもの。scripts/build_base.sh が取ってくる）。
-//! あなたの記録と同じ数え方で数え、min 回より少ないものは捨てる（基礎の記録を小さくする）。
+//! あなたの記録と同じ数え方で数え（読みごとの表記・直前の語ごとの表記・辞書にない名詞）、助詞のあとの語は
+//! その前の内容語・助詞との組でも数える。min 回より少ないものは捨てる（基礎の記録を小さくする）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::{Analyzer, Unit};
-use kotonami_engine::base::BaseModel;
+use kotonami_engine::base::{BaseModel, TriCounts};
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::text::{sentences, splitlines};
 use kotonami_engine::user_model::UserModel;
@@ -149,22 +150,23 @@ fn main() -> Result<()> {
         chunks.last_mut().unwrap().push(l);
     }
     let dic = sudachi_dic(&data);
-    let models: Vec<UserModel> = std::thread::scope(|s| {
+    let models: Vec<(UserModel, TriCounts)> = std::thread::scope(|s| {
         let hs: Vec<_> = chunks
             .iter()
             .map(|chunk| {
                 let (sysdict, dic) = (&sysdict, &dic);
-                s.spawn(move || -> Result<UserModel> {
+                s.spawn(move || -> Result<(UserModel, TriCounts)> {
                     let mut analyzer = Analyzer::open(dic)?;
-                    let mut m = UserModel::new();
+                    let (mut m, mut tri) = (UserModel::new(), TriCounts::new());
                     for line in chunk {
                         for sent in sentences(line) {
                             let a = analyzer.tokens(&sent, Unit::A);
                             let c = analyzer.tokens(&sent, Unit::C);
                             m.learn_tokens(&a, &c, sysdict);
+                            tri.count(&a);
                         }
                     }
-                    Ok(m)
+                    Ok((m, tri))
                 })
             })
             .collect();
@@ -173,14 +175,22 @@ fn main() -> Result<()> {
     drop(lines);
     drop(text);
     let mut models = models.into_iter();
-    let mut base = models.next().unwrap_or_default();
-    for m in models {
+    let (mut base, mut tri) = models.next().unwrap_or_default();
+    for (m, t) in models {
         base.merge(m);
+        tri.merge(t);
     }
     base.prune(min);
-    BaseModel::write(&base, &out)?;
-    let b = BaseModel::open(&out)?;
-    let (u, bi, w) = b.sizes();
-    eprintln!("{}：読み {u}・直前の語との組 {bi}・辞書にない名詞 {w}（{min} 回以上）", out.display());
+    tri.prune(min);
+    BaseModel::write(&base, &tri, &out)?;
+    let z = BaseModel::open(&out)?.sizes();
+    eprintln!(
+        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）",
+        out.display(),
+        z.readings,
+        z.pairs,
+        z.triples,
+        z.words
+    );
     Ok(())
 }

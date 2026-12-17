@@ -28,11 +28,14 @@ PAST_WRITING = """\
 """
 
 # 基礎（一般の文章から学んだ記録）で変わる読みの見本（この試作のために書いた文。Rust の demo と同じ）。
-# 最後の一つは悪くなる例：百科事典の文章では「で」のあとは「乾燥」が多い。
+# 「写真を」「服を」は、助詞の前の語まで見て直るもの。最後の一つは悪くなる例：百科事典の文章では「で」のあとは
+# 「乾燥」が多く、「読んで」のあとの「感想」は少なすぎて数えていない。
 BASE_CASES = [
     'がらすのさらにさらだをもる',
     'しょうでんりょくのせっけい',
     'あめがふってきた',
+    'しゃしんをとる',
+    'ふくをきる',
     'ほんをよんでかんそうをかく',
 ]
 
@@ -64,7 +67,7 @@ def main():
     if os.path.exists('data/base/base.tsv'):
         t = time.perf_counter()
         base = BaseModel.load('data/base/base.tsv')
-        print(f'（基礎の記録 {len(base.uni)} 読み・直前の語との組 {len(base.bi)}・辞書にない名詞 '
+        print(f'（基礎の記録 {len(base.uni)} 読み・直前の語との組 {len(base.bi)}・助詞の前の語との組 {len(base.tri)}・辞書にない名詞 '
               f'{sum(len(v) for v in base.words.values())} を {time.perf_counter() - t:.2f} 秒で読み込み）\n')
         dict_only, with_base = Converter(sysdict), Converter(sysdict, base=base)
         print('■ 基礎（一般の文章から学んだ記録）の効き目：辞書だけ → 辞書＋基礎')

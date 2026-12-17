@@ -28,7 +28,7 @@ use crate::analyze::{Analyzer, Cls, Unit};
 use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
 use crate::text::{has_kanji, last_chars, sentences, stem, to_kata, word_key};
-use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS};
+use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, NUM};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -96,6 +96,10 @@ pub struct Params {
     /// 基礎：システム辞書にない名詞のコスト（よく出た語ほど base_word_w × log(回数) だけ下げる）
     pub base_word_cost: f64,
     pub base_word_w: f64,
+    /// 基礎：直前の語が助詞のとき、その前の内容語と助詞のあとの頻度について、base_beta と同じ
+    pub base_tri: f64,
+    /// 基礎：その前の内容語と助詞のあとの頻度で数える回数の上限
+    pub base_cap_tri: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -124,6 +128,8 @@ impl Default for Params {
             base_cap_bi: 40.0,
             base_word_cost: 9000.0,
             base_word_w: 500.0,
+            base_tri: 50.0,
+            base_cap_tri: 40.0,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -411,7 +417,8 @@ impl<'a> Scorer<'a> {
     ///
     /// 学習を効かせるのは、その位置で辞書のコストが最良から margin 以内の候補（elig）だけ。
     /// 品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
-    fn rerank(&mut self, r: &str, scored: &Scored, prev_surface: &str) -> Vec<Candidate> {
+    /// prev2 は、直前の語が助詞のときだけ、その前の語（ほかは空）。
+    fn rerank(&mut self, r: &str, scored: &Scored, prev_surface: &str, prev2: &str) -> Vec<Candidate> {
         let t = self.p.temp;
         let m = scored.values().map(|v| v.0).fold(f64::INFINITY, f64::min);
         let w: Vec<f64> = scored.values().map(|v| (-(v.0 - m) / t).exp()).collect();
@@ -454,7 +461,9 @@ impl<'a> Scorer<'a> {
         if let Some(base) = self.base {
             // 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
             // あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
-            // 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）
+            // 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）。
+            // 直前の語が助詞なら、その前の内容語と助詞のあとの記録を重ねる（「を」のあとだけでは とる は「取る」が多いが、
+            // 「写真を」のあとなら「撮る」、のように。直前の語の記録の代わりにすると、回数の少ない記録で強い記録を薄めてしまう）
             let mine = self.user;
             if !mine.is_some_and(|m| m.uni.get(r).is_some_and(|u| !u.is_empty())) {
                 if let Some(c) = base.uni(r) {
@@ -465,6 +474,9 @@ impl<'a> Scorer<'a> {
             if !prev_surface.is_empty() && prev_surface != BOS && !has_bi {
                 if let Some(c) = base.bi(prev_surface, r) {
                     update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_beta, self.p.base_cap_bi, "");
+                }
+                if let Some(c) = if prev2.is_empty() { None } else { base.tri(prev2, prev_surface, r) } {
+                    update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_tri, self.p.base_cap_tri, "");
                 }
             }
         }
@@ -571,13 +583,14 @@ impl<'a> Converter<'a> {
         let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
         let (path, nodes) = self.segment(&mut sc, reading, &chars);
         let mut segs = Vec::with_capacity(path.len());
-        let (mut prev_rid, mut prev_surface) = (0u16, prev.to_string());
+        // 直前の語と、その前の語（はじめは無い）
+        let (mut prev_rid, mut prev_surface, mut prev2) = (0u16, prev.to_string(), String::new());
         for (k, &nd) in path.iter().enumerate() {
             let next_lid = if k + 1 < path.len() { nodes[path[k + 1]].lid } else { 0 };
             let r = slice(nodes[nd].start, nodes[nd].end);
-            let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, next_lid);
+            let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, &prev2, next_lid);
             prev_rid = cands[0].rid;
-            prev_surface = cands[0].surface.clone();
+            prev2 = std::mem::replace(&mut prev_surface, cands[0].surface.clone());
             segs.push(Segment {
                 reading: r.to_string(),
                 surface: cands[0].surface.clone(),
@@ -664,6 +677,7 @@ impl<'a> Converter<'a> {
         r: &str,
         prev_rid: u16,
         prev_surface: &str,
+        prev2: &str,
         next_lid: u16,
     ) -> Vec<Candidate> {
         let mut scored: Scored = IndexMap::new();
@@ -687,7 +701,9 @@ impl<'a> Converter<'a> {
             // ひらがな・カタカナはいつも候補に
             scored.entry(s).or_insert((worst + 1000.0, nid, Cls::N));
         }
-        sc.rerank(r, &scored, prev_surface)
+        // 直前の語が助詞なら、その前の語も見る（基礎の記録）。文の頭・数字の印は語ではないので見ない
+        let p_word = self.sys.cls[prev_rid as usize] == Cls::P && prev2 != BOS && prev2 != NUM;
+        sc.rerank(r, &scored, prev_surface, if p_word { prev2 } else { "" })
     }
 
     pub fn convert_text(&self, reading: &str, ctx: Option<&Context>, prev: &str) -> String {
@@ -735,7 +751,7 @@ impl<'a> Converter<'a> {
             }
             let base = scored.values().map(|v| v.0).fold(f64::INFINITY, f64::min);
             let used = sc.user.map(|u| u.surfaces(r)).unwrap_or_default();
-            for c in sc.rerank(r, &scored, prev).into_iter().take(5) {
+            for c in sc.rerank(r, &scored, prev, "").into_iter().take(5) {
                 // 長い読みほど打つ手間が省けるので少しだけ上げる
                 let extra = 150 * (r.chars().count() as i64 - plen as i64);
                 let mut v = base + c.score

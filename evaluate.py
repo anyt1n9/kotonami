@@ -125,7 +125,7 @@ def main() -> None:
     sysdict = SystemDictionary('data/mozc')
     base = load_base(args.base, args.no_base)
     if base:
-        print(f'基礎の記録：読み {len(base.uni)}・直前の語との組 {len(base.bi)}・辞書にない名詞 '
+        print(f'基礎の記録：読み {len(base.uni)}・直前の語との組 {len(base.bi)}・助詞の前の語との組 {len(base.tri)}・辞書にない名詞 '
               f'{sum(len(v) for v in base.words.values())}', file=sys.stderr)
     else:
         print('基礎の記録：使わない', file=sys.stderr)

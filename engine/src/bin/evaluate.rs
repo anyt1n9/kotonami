@@ -84,12 +84,13 @@ fn main() -> Result<()> {
         }
     };
     match &base {
-        Some(b) => eprintln!(
-            "基礎の記録：読み {}・直前の語との組 {}・辞書にない名詞 {}",
-            b.sizes().0,
-            b.sizes().1,
-            b.sizes().2
-        ),
+        Some(b) => {
+            let z = b.sizes();
+            eprintln!(
+                "基礎の記録：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}",
+                z.readings, z.pairs, z.triples, z.words
+            )
+        }
         None => eprintln!("基礎の記録：使わない"),
     }
     let mut user = UserModel::new();

@@ -4,8 +4,8 @@
 #              Google が TensorFlow Datasets のために公開しているファイルを、版と sha256 を決めて取る。
 #   ライセンス : CC BY-SA 3.0（元は Wikipedia の記事。作った base.tsv も、人に渡すならこのライセンスで、
 #              出典を書いて渡す。リポジトリには入れない。data/base/LICENSE-wiki40b と SOURCE.txt を消さずに残す）
-#   かかるもの : 取ってくる 約 540MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 4 分・メモリ 約 6GB（4 並列）。
-#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。
+#   かかるもの : 取ってくる 約 540MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 5 分・メモリ 約 7GB（4 並列）。
+#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 54MB。
 # 先に scripts/fetch_data.sh で辞書を取っておくこと。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,7 +13,8 @@ out="$repo/data/base"
 src="$out/src"
 threads="${THREADS:-4}"
 min=5
-version="wiki40b-ja-1.3.0 train 0-3 min $min"
+# 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
+version="kotonami-base 2: wiki40b-ja-1.3.0 train 0-3 min $min"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
 
 if [ "$(cat "$out/VERSION" 2>/dev/null)" = "$version" ] && [ -s "$out/base.tsv" ]; then
@@ -49,7 +50,8 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   Mandy Guo, Zihang Dai, Denny Vrandecic, Rami Al-Rfou. "Wiki-40B: Multilingual Language Model Dataset". LREC 2020.
   取得元：$url/
   元の文章は Wikipedia の記事（著作者は Wikipedia の執筆者）。ライセンスは CC BY-SA 3.0（LICENSE-wiki40b）。
-変更：文章を形態素解析して、読みごとの表記・直前の語ごとの表記・辞書にない名詞を数え、$min 回より少ないものを捨てた。
+変更：文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・辞書にない名詞を数え、
+$min 回より少ないものを捨てた。
 人に渡すときは、このファイルと LICENSE-wiki40b を一緒に渡し、CC BY-SA 3.0 で渡してください。
 EOF
 echo "$version" > "$out/VERSION"

@@ -29,9 +29,16 @@ const PAST_WRITING: &str = "\
 ";
 
 /// 基礎（一般の文章から学んだ記録）で変わる読みの見本（この試作のために書いた文。demo.py と同じ）。
-/// 最後の一つは悪くなる例：百科事典の文章では「で」のあとは「乾燥」が多い。
-const BASE_CASES: [&str; 4] =
-    ["がらすのさらにさらだをもる", "しょうでんりょくのせっけい", "あめがふってきた", "ほんをよんでかんそうをかく"];
+/// 「写真を」「服を」は、助詞の前の語まで見て直るもの。最後の一つは悪くなる例：百科事典の文章では「で」のあとは
+/// 「乾燥」が多く、「読んで」のあとの「感想」は少なすぎて数えていない。
+const BASE_CASES: [&str; 6] = [
+    "がらすのさらにさらだをもる",
+    "しょうでんりょくのせっけい",
+    "あめがふってきた",
+    "しゃしんをとる",
+    "ふくをきる",
+    "ほんをよんでかんそうをかく",
+];
 
 const CASES: [(&str, &str); 3] = [
     ("昨日はホールでピアノの演奏を", "かんしょうした"),
@@ -79,9 +86,13 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let base = if path.exists() { Some(BaseModel::open(&path)?) } else { None };
     if let Some(b) = &base {
-        let (u, bi, w) = b.sizes();
+        let z = b.sizes();
         println!(
-            "（基礎の記録 {u} 読み・直前の語との組 {bi}・辞書にない名詞 {w} を {:.2} 秒で読み込み）\n",
+            "（基礎の記録 {} 読み・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {} を {:.2} 秒で読み込み）\n",
+            z.readings,
+            z.pairs,
+            z.triples,
+            z.words,
             t.elapsed().as_secs_f64()
         );
         let dict_only = Converter::new(&sysdict, None, Params::default());
