@@ -128,6 +128,10 @@ pub struct Token {
     pub content: bool,
     pub key: Option<String>,
     pub cls: Cls,
+    /// 正規化した形（つなが → 繋ぐ、とき → 時、について の つい → つく）。かなで書いた語の漢字を知るのに使う
+    pub lemma: String,
+    /// 辞書の形（書いたままの字で。つなが → つなぐ）
+    pub base: String,
 }
 
 /// 区切りの単位。A は短い単位、C は長い単位（使用量・利用規約など）。
@@ -179,7 +183,8 @@ impl Analyzer {
             let content = CONTENT_POS.contains(&pos.as_str()) && reading.is_some();
             let key = word_key(&surface).map(str::to_string);
             let cls = sudachi_class(&pos);
-            out.push(Token { surface, reading, pos, content, key, cls });
+            let (lemma, base) = (m.normalized_form().to_string(), m.dictionary_form().to_string());
+            out.push(Token { surface, reading, pos, content, key, cls, lemma, base });
         }
         out
     }

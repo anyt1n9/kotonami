@@ -7,6 +7,7 @@
 2 段目：区切った語ごとに候補を並べ直す
   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
   あなたの記録で順に更新する。
+  - 表記（notation）  : 同じ語をかなと漢字のどちらで書いてきたか（語の芯ごと。活用形・複合語をまたいで効く）
   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
   - 話題（topic）     : 文脈の語 1 つ 1 つについて、あなたの過去の文章でその候補と同じ段落に
@@ -25,7 +26,7 @@ from typing import Optional
 
 import numpy as np
 
-from .analyze import Analyzer, sentences, word_key
+from .analyze import Analyzer, has_kanji, sentences, stem, word_key
 from .dictionary import SystemDictionary
 from .user_model import BOS, UserModel
 
@@ -38,6 +39,8 @@ class Params:
     temp: float = 500.0        # コストと確率の換算（コスト = -temp × log 確率）
     alpha: float = 8.0         # 個人の頻度：辞書をどれだけ信じるか（大きいほど辞書寄り）
     beta: float = 0.5          # 直前の語：同上
+    gamma: float = 8.0         # 表記（かなか漢字か）：同上
+    kana_eps: float = 1.0      # 表記：その読みでひらがなの語を書いた記録が少ないとき、ひらがなの候補を「漢字の語をかなで書いたもの」と見る強さ
     w_topic: float = 1.0       # 話題の強さ（文脈との関連の対数比に掛ける）
     mu: float = 1.0            # 話題：記録の少ない候補を中立に寄せる強さ
     w_cache: float = 1500.0    # 文書内の繰り返しの強さ
@@ -169,6 +172,46 @@ class _Scorer:
             self._topic[key] = sum(vals[:3]) / 3.0  # 強い上位 3 語の平均（多い文脈ほど得をしないように）
         return self._topic[key]
 
+    def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict) -> None:
+        """表記：ひらがなの候補と漢字の候補のあいだで確率を移す。
+
+        漢字の候補ごとに、その語の芯（付い → 付・つ、その時 → 時・とき）をあなたがかなと漢字のどちらで書いてきたかで分ける。
+        ひらがなの候補の確率は、まず「漢字の語をかなで書いたもの」の分（その読みでの記録から。助詞の「か」や
+        「について」の「つい」のような、漢字のない語の分は除く）を、漢字の候補の確率に比例して、それぞれの語のかな書きと見る。
+        """
+        if r not in scored:
+            return
+        kanji = [s for s in elig if s != r and has_kanji(s)]
+        tot = sum(p[s] for s in kanji)
+        if tot <= 0:
+            return
+        only, kl = self.user.kana.get(r, (0, 0))
+        tr = (kl + self.p.kana_eps) / (only + kl + self.p.kana_eps)
+        pk, g, pk_before = p[r] * tr, self.p.gamma, p[r]
+        gain, moved = [], []
+        for s in kanji:
+            k = stem(s, r)
+            ev = self.user.notation.get(k) if k else None
+            if not ev:
+                continue
+            a, b = ev
+            share = pk * p[s] / tot  # この語をかなで書いたものと見る、ひらがなの候補の確率
+            m = p[s] + share
+            new = m * (b + g * p[s] / m) / (a + b + g)
+            gain.append(m - new - share)
+            moved.append((s, a, b, p[s]))
+            p[s] = new
+        p[r] += sum(gain)
+        # 理由は、ひらがなの候補との順が入れ替わったときだけ出す
+        kana_n = 0
+        for s, a, b, before in moved:
+            if before <= pk_before and p[s] > p[r]:
+                why[s].append(f'漢字書き {b}')
+            elif before > pk_before and p[s] < p[r]:
+                kana_n = max(kana_n, a)
+        if kana_n:
+            why[r].append(f'かな書き {kana_n}')
+
     def rerank(self, r: str, scored: dict, prev_surface: str) -> list[Candidate]:
         """scored：表記 → (その位置での辞書のコスト, 右 ID, 品詞の分類)。確率を順に更新して並べ直す。
 
@@ -196,6 +239,8 @@ class _Scorer:
                     why[s].append(label if label == '話題' else f'{label} {n}')
 
         if self.user:
+            # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
+            self.notation(r, scored, elig, p, why)
             u = self.user.uni.get(r)
             if u:
                 update(u, self.p.alpha, '頻度')
@@ -212,12 +257,20 @@ class _Scorer:
             c = {s: self.ctx.weights.get(k, 0.0) for s, k in keyed.items()}
             tmax, cmax = max(t.values()), max(c.values())
             for s in keyed:
-                # 文脈に合う候補・いま書いている文書にもう出た語を、ほかの候補より上に（区切り方は変えない）
-                final[s] += T * self.p.w_topic * (tmax - t[s]) + self.p.w_cache * (cmax - c[s])
+                # 文脈に合う候補・いま書いている文書にもう出た語を上げる（区切り方は変えない）
+                final[s] -= T * self.p.w_topic * t[s] + self.p.w_cache * c[s]
                 if t[s] > 0 and t[s] == tmax:
                     why[s].append('話題')
                 if c[s] > 0 and c[s] == cmax:
                     why[s].append('文書に既出')
+            # ひらがなの候補（語の芯がないので話題を測れない）は、漢字の候補の話題・繰り返しを確率の重みで平均したもの。
+            # かなと漢字は同じ語の書き方の違いなので、どちらで書くかは話題では決めない
+            if r in scored:
+                pw = sum(p[s] for s in keyed)
+                if pw > 0:
+                    at = sum(p[s] * t[s] for s in keyed) / pw
+                    ac = sum(p[s] * c[s] for s in keyed) / pw
+                    final[r] -= T * self.p.w_topic * at + self.p.w_cache * ac
         ranked = sorted(final.items(), key=lambda kv: kv[1])
         return [Candidate(s, v, scored[s][1], '・'.join(why[s])) for s, v in ranked]
 

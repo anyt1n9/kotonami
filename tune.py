@@ -17,6 +17,7 @@ from ime.user_model import UserModel
 GRID = {
     'alpha': [2, 4, 8, 16],
     'beta': [0.5, 1, 2],
+    'gamma': [2, 4, 8, 16],
     'seg_w': [0, 150, 300, 450],
     'margin': [2000, 3000, 4500],
     'w_topic': [0, 0.3, 1.0, 2.0],

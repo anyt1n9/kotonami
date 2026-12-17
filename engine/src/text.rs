@@ -92,6 +92,30 @@ pub fn has_kanji(s: &str) -> bool {
     s.chars().any(is_kanji)
 }
 
+/// 表記の学習に使う「語の芯」とその読み。表記と読みに共通する前後のひらがなを外したもの。
+///
+/// 付け/つけ → (付, つ)、分からない/わからない → (分, わ)、その時/そのとき → (時, とき)、
+/// やり取り/やりとり → (取, と)。活用形や複合語が違っても、同じ漢字の部分は同じ芯になる。漢字がなければ None。
+pub fn stem<'a>(surface: &'a str, reading: &'a str) -> Option<(&'a str, &'a str)> {
+    let okuri = |c: char| matches!(c, '\u{3041}'..='\u{3096}');
+    let (mut s, mut r) = (surface, reading);
+    while let (Some(a), Some(b)) = (s.chars().next(), r.chars().next()) {
+        if a != b || !okuri(a) {
+            break;
+        }
+        s = &s[a.len_utf8()..];
+        r = &r[b.len_utf8()..];
+    }
+    while let (Some(a), Some(b)) = (s.chars().next_back(), r.chars().next_back()) {
+        if a != b || !okuri(a) {
+            break;
+        }
+        s = &s[..s.len() - a.len_utf8()];
+        r = &r[..r.len() - b.len_utf8()];
+    }
+    (has_kanji(s) && !r.is_empty()).then_some((s, r))
+}
+
 /// 話題の手がかりにする「語の芯」。送りがなを外した漢字・カタカナの部分。
 ///
 /// 書い・書く → 書、鑑賞 → 鑑賞、すりガラス → すりガラス。ひらがなだけの語は None。
@@ -213,6 +237,12 @@ mod tests {
         assert_eq!(word_key("鑑賞"), Some("鑑賞"));
         assert_eq!(word_key("すりガラス"), Some("すりガラス"));
         assert_eq!(word_key("すべて"), None);
+        assert_eq!(stem("付け", "つけ"), Some(("付", "つ")));
+        assert_eq!(stem("分からない", "わからない"), Some(("分", "わ")));
+        assert_eq!(stem("その時", "そのとき"), Some(("時", "とき")));
+        assert_eq!(stem("やり取り", "やりとり"), Some(("取", "と")));
+        assert_eq!(stem("繋ぐ", "つなぐ"), Some(("繋", "つな")));
+        assert_eq!(stem("すべて", "すべて"), None);
     }
 
     #[test]

@@ -59,6 +59,23 @@ pub struct SystemDictionary {
 }
 
 impl SystemDictionary {
+    /// 中身のない辞書（試験用）。
+    #[cfg(test)]
+    pub fn empty() -> SystemDictionary {
+        SystemDictionary {
+            pool: String::new(),
+            readings: Vec::new(),
+            entries: Vec::new(),
+            conn: vec![0],
+            n_ids: 1,
+            pos_names: Vec::new(),
+            major: Vec::new(),
+            cls: Vec::new(),
+            noun_id: 0,
+            max_key_len: 24,
+        }
+    }
+
     /// data/mozc の中身を読む（dictionary00〜09.txt・connection_single_column.txt・id.def）。
     pub fn open(data_dir: &Path) -> Result<SystemDictionary> {
         let read = |name: &str| -> Result<String> {

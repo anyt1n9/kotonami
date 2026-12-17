@@ -15,9 +15,10 @@ use kotonami_engine::eval::{lines, run};
 use kotonami_engine::user_model::UserModel;
 use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
 
-const GRID: [(&str, &[f64]); 6] = [
+const GRID: [(&str, &[f64]); 7] = [
     ("alpha", &[2.0, 4.0, 8.0, 16.0]),
     ("beta", &[0.5, 1.0, 2.0]),
+    ("gamma", &[2.0, 4.0, 8.0, 16.0]),
     ("seg_w", &[0.0, 150.0, 300.0, 450.0]),
     ("margin", &[2000.0, 3000.0, 4500.0]),
     ("w_topic", &[0.0, 0.3, 1.0, 2.0]),

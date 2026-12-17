@@ -65,6 +65,31 @@ def has_kanji(s: str) -> bool:
     return bool(_HAS_KANJI.search(s))
 
 
+def is_hiragana(s: str) -> bool:
+    return bool(_HIRA.fullmatch(s))
+
+
+def _okuri(ch: str) -> bool:
+    return '\u3041' <= ch <= '\u3096'
+
+
+def stem(surface: str, reading: str) -> Optional[tuple[str, str]]:
+    """表記の学習に使う「語の芯」とその読み。表記と読みに共通する前後のひらがなを外したもの。
+
+    付け/つけ → (付, つ)、分からない/わからない → (分, わ)、その時/そのとき → (時, とき)、
+    やり取り/やりとり → (取, と)。活用形や複合語が違っても、同じ漢字の部分は同じ芯になる。漢字がなければ None。
+    """
+    i = 0
+    while i < len(surface) and i < len(reading) and surface[i] == reading[i] and _okuri(surface[i]):
+        i += 1
+    s, r = surface[i:], reading[i:]
+    j = 0
+    while j < len(s) and j < len(r) and s[-1 - j] == r[-1 - j] and _okuri(s[-1 - j]):
+        j += 1
+    s, r = s[:len(s) - j], r[:len(r) - j]
+    return (s, r) if has_kanji(s) and r else None
+
+
 class Token(NamedTuple):
     surface: str
     reading: Optional[str]  # 打つときのひらがな。日本語でない（英数字・記号）なら None
@@ -72,6 +97,8 @@ class Token(NamedTuple):
     content: bool
     key: Optional[str]
     cls: str = 'OTHER'      # 品詞の粗い分類（N・V・P…）
+    lemma: str = ''         # 正規化した形（つなが → 繋ぐ、とき → 時、について の つい → つく）
+    base: str = ''          # 辞書の形（書いたままの字で。つなが → つなぐ）
 
 
 def typing_reading(surface: str, reading_form: str) -> Optional[str]:
@@ -117,5 +144,5 @@ class Analyzer:
             pos = pos_full[0]
             r = typing_reading(s, m.reading_form())
             out.append(Token(s, r, pos, pos in CONTENT_POS and r is not None, word_key(s),
-                             sudachi_class(pos_full)))
+                             sudachi_class(pos_full), m.normalized_form(), m.dictionary_form()))
         return out

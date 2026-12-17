@@ -7,6 +7,7 @@
 //! 2 段目：区切った語ごとに候補を並べ直す
 //!   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
 //!   あなたの記録で順に更新する。
+//!   - 表記（notation）  : 同じ語をかなと漢字のどちらで書いてきたか（語の芯ごと。活用形・複合語をまたいで効く）
 //!   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
 //!   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
 //!   - 話題（topic）     : 文脈の語が、あなたの過去の文章でその候補と同じ段落に「偶然より出やすいか」
@@ -24,8 +25,8 @@ use serde::Deserialize;
 
 use crate::analyze::{Analyzer, Cls, Unit};
 use crate::dictionary::SystemDictionary;
-use crate::text::{last_chars, sentences, to_kata, word_key};
-use crate::user_model::{PairRef, SurfClsRef, UserModel};
+use crate::text::{has_kanji, last_chars, sentences, stem, to_kata, word_key};
+use crate::user_model::{Counts, PairRef, SurfClsRef, UserModel};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -60,6 +61,10 @@ pub struct Params {
     pub alpha: f64,
     /// 直前の語：同上
     pub beta: f64,
+    /// 表記（かなか漢字か）：同上
+    pub gamma: f64,
+    /// 表記：その読みでひらがなの語を書いた記録が少ないとき、ひらがなの候補を「漢字の語をかなで書いたもの」と見る強さ
+    pub kana_eps: f64,
     /// 話題の強さ（文脈との関連の対数比に掛ける）
     pub w_topic: f64,
     /// 話題：記録の少ない候補を中立に寄せる強さ
@@ -88,6 +93,8 @@ impl Default for Params {
             temp: 500.0,
             alpha: 8.0,
             beta: 0.5,
+            gamma: 8.0,
+            kana_eps: 1.0,
             w_topic: 1.0,
             mu: 1.0,
             w_cache: 1500.0,
@@ -308,6 +315,62 @@ impl<'a> Scorer<'a> {
         v
     }
 
+    /// 表記：ひらがなの候補と漢字の候補のあいだで確率を移す。
+    ///
+    /// 漢字の候補ごとに、その語の芯（付い → 付・つ、その時 → 時・とき）をあなたがかなと漢字のどちらで書いてきたかで分ける。
+    /// ひらがなの候補の確率は、まず「漢字の語をかなで書いたもの」の分（その読みでの記録から。助詞の「か」や
+    /// 「について」の「つい」のような、漢字のない語の分は除く）を、漢字の候補の確率に比例して、それぞれの語のかな書きと見る。
+    fn notation(
+        &self,
+        user: &UserModel,
+        r: &str,
+        scored: &Scored,
+        elig: &[usize],
+        p: &mut [f64],
+        why: &mut [Vec<String>],
+    ) {
+        let Some(k0) = scored.get_index_of(r) else {
+            return;
+        };
+        let kanji: Vec<usize> =
+            elig.iter().copied().filter(|&i| i != k0 && has_kanji(scored.get_index(i).unwrap().0)).collect();
+        let s = py_sum(kanji.iter().map(|&i| p[i]));
+        if s <= 0.0 {
+            return;
+        }
+        let (only, kl) = user.kana.get(r).copied().unwrap_or((0, 0));
+        let tr = (kl as f64 + self.p.kana_eps) / ((only + kl) as f64 + self.p.kana_eps);
+        let (pk, g, pk_before) = (p[k0] * tr, self.p.gamma, p[k0]);
+        let (mut gain, mut moved) = (Vec::new(), Vec::new());
+        for &i in &kanji {
+            let Some((k, rk)) = stem(scored.get_index(i).unwrap().0, r) else {
+                continue;
+            };
+            let Some(&(a, b)) = user.notation.get(&PairRef(k, rk)) else {
+                continue;
+            };
+            let share = pk * p[i] / s; // この語をかなで書いたものと見る、ひらがなの候補の確率
+            let m = p[i] + share;
+            let new = m * (b as f64 + g * p[i] / m) / ((a + b) as f64 + g);
+            gain.push(m - new - share);
+            moved.push((i, a, b, p[i]));
+            p[i] = new;
+        }
+        p[k0] += py_sum(gain);
+        // 理由は、ひらがなの候補との順が入れ替わったときだけ出す
+        let mut kana_n = 0;
+        for (i, a, b, before) in moved {
+            if before <= pk_before && p[i] > p[k0] {
+                why[i].push(format!("漢字書き {b}"));
+            } else if before > pk_before && p[i] < p[k0] {
+                kana_n = kana_n.max(a);
+            }
+        }
+        if kana_n != 0 {
+            why[k0].push(format!("かな書き {kana_n}"));
+        }
+    }
+
     /// 確率を順に更新して並べ直す。
     ///
     /// 学習を効かせるのは、その位置で辞書のコストが最良から margin 以内の候補（elig）だけ。
@@ -322,7 +385,7 @@ impl<'a> Scorer<'a> {
             scored.values().enumerate().filter(|(_, v)| v.0 - m <= self.p.margin).map(|(i, _)| i).collect();
         let mut why: Vec<Vec<String>> = vec![Vec::new(); scored.len()];
 
-        let mut update = |p: &mut Vec<f64>, counts: &crate::user_model::Counts, strength: f64, label: &str| {
+        let update = |p: &mut Vec<f64>, why: &mut Vec<Vec<String>>, counts: &Counts, strength: f64, label: &str| {
             let count = |i: usize| {
                 let (s, v) = scored.get_index(i).unwrap();
                 counts.get(&SurfClsRef(s, v.2)).copied().unwrap_or(0)
@@ -343,15 +406,17 @@ impl<'a> Scorer<'a> {
         };
 
         if let Some(user) = self.user {
+            // 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
+            self.notation(user, r, scored, &elig, &mut p, &mut why);
             if let Some(u) = user.uni.get(r) {
                 if !u.is_empty() {
-                    update(&mut p, u, self.p.alpha, "頻度");
+                    update(&mut p, &mut why, u, self.p.alpha, "頻度");
                 }
             }
             if !prev_surface.is_empty() {
                 if let Some(b) = user.bi.get(&PairRef(prev_surface, r)) {
                     if !b.is_empty() {
-                        update(&mut p, b, self.p.beta, &format!("「{prev_surface}」のあと"));
+                        update(&mut p, &mut why, b, self.p.beta, &format!("「{prev_surface}」のあと"));
                     }
                 }
             }
@@ -371,13 +436,23 @@ impl<'a> Scorer<'a> {
             let tmax = tv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let cmax = cv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             for (j, (i, _)) in keyed.iter().enumerate() {
-                // 文脈に合う候補・いま書いている文書にもう出た語を、ほかの候補より上に（区切り方は変えない）
-                fin[*i] += t * self.p.w_topic * (tmax - tv[j]) + self.p.w_cache * (cmax - cv[j]);
+                // 文脈に合う候補・いま書いている文書にもう出た語を上げる（区切り方は変えない）
+                fin[*i] -= t * self.p.w_topic * tv[j] + self.p.w_cache * cv[j];
                 if tv[j] > 0.0 && tv[j] == tmax {
                     why[*i].push("話題".to_string());
                 }
                 if cv[j] > 0.0 && cv[j] == cmax {
                     why[*i].push("文書に既出".to_string());
+                }
+            }
+            // ひらがなの候補（語の芯がないので話題を測れない）は、漢字の候補の話題・繰り返しを確率の重みで平均したもの。
+            // かなと漢字は同じ語の書き方の違いなので、どちらで書くかは話題では決めない
+            if let Some(k0) = scored.get_index_of(r) {
+                let pw = py_sum(keyed.iter().map(|(i, _)| p[*i]));
+                if pw > 0.0 {
+                    let at = py_sum(keyed.iter().zip(&tv).map(|((i, _), v)| p[*i] * v)) / pw;
+                    let ac = py_sum(keyed.iter().zip(&cv).map(|((i, _), v)| p[*i] * v)) / pw;
+                    fin[k0] -= t * self.p.w_topic * at + self.p.w_cache * ac;
                 }
             }
         }

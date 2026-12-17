@@ -6,6 +6,11 @@
 - bi    : 直前の語のあとで、その読みにどの表記を選んだか（例：「の」のあとの しよう）
 - cooc  : 同じ段落に一緒に出た語の芯（話題の手がかり。例：熱帯魚 と 観賞）
 - words : システム辞書にない語（固有名詞・専門用語）。自動で自分の辞書に足す
+- notation : 語の芯（漢字の部分とその読み）ごとに、かなと漢字のどちらで書いたか（例：繋（つな）→ かな 6 回）。
+          活用形・複合語をまたいで効く（「つなぐ」「つないで」と書いていれば「つながない」もかなに）。
+          かなで書いた語の漢字は、形態素解析の正規化した形から知る（「について」の「つい」は「つく」で、付く とは分ける）
+- kana  : 読みごとに、ひらがなで書いた語が「漢字のない語」（助詞の「か」・について の「つい」）だったか、
+          「漢字のある語をかなで書いたもの」だったか（表記の学習で、ひらがなの候補のどれだけを漢字の語の分と見るかに使う）
 """
 from __future__ import annotations
 
@@ -13,7 +18,7 @@ import json
 import math
 from collections import Counter, defaultdict
 
-from .analyze import Analyzer, has_kanji, sentences, word_key
+from .analyze import Analyzer, has_kanji, is_hiragana, sentences, stem, word_key
 
 BOS = '<BOS>'
 NUM = '<NUM>'
@@ -29,6 +34,21 @@ def prev_marker(text_before: str) -> str:
     return NUM if t and t[-1].isdigit() else BOS
 
 
+def notation_of(t):
+    """表記の記録に使う、(語の芯, その読み, かなで書いたか)。
+    漢字で書いた語は表記から（付け → 付・つ）、かなで書いた語は正規化した形から（つなが → 繋ぐ・つなぐ → 繋・つな）。"""
+    r = t.reading
+    if r is None:
+        return None
+    if has_kanji(t.surface):
+        k = stem(t.surface, r)
+        return (k[0], k[1], False) if k else None
+    if is_hiragana(t.surface) and has_kanji(t.lemma) and is_hiragana(t.base):
+        k = stem(t.lemma, t.base)
+        return (k[0], k[1], True) if k else None
+    return None
+
+
 class UserModel:
     MAX_KEYS_PER_UNIT = 60
 
@@ -39,6 +59,8 @@ class UserModel:
         self.cooc: dict[str, Counter] = defaultdict(Counter)
         self.n_units = 0
         self.words: dict[str, Counter] = defaultdict(Counter)
+        self.notation: dict[tuple[str, str], list] = {}  # (語の芯, 読み) → [かなで書いた回数, 漢字で書いた回数]
+        self.kana: dict[str, list] = {}  # 読み → [漢字のない語の回数, 漢字のある語をかなで書いた回数]
 
     # ---- 学ぶ ---------------------------------------------------------
     def learn_tokens(self, toks_a, toks_c, sysdict) -> list[str]:
@@ -49,6 +71,11 @@ class UserModel:
                 prev = NUM if is_number(t.surface) else BOS
                 continue
             self.uni[t.reading][(t.surface, t.cls)] += 1
+            nt = notation_of(t)
+            if is_hiragana(t.surface):
+                self.kana.setdefault(t.reading, [0, 0])[1 if nt and nt[2] else 0] += 1
+            if nt:
+                self.notation.setdefault((nt[0], nt[1]), [0, 0])[0 if nt[2] else 1] += 1
             self.bi[(prev, t.reading)][(t.surface, t.cls)] += 1
             prev = t.surface
         a_set = {(t.reading, t.surface) for t in toks_a}
@@ -104,7 +131,15 @@ class UserModel:
 
     # ---- 消す（本人がいつでも消せるように） ---------------------------
     def forget(self, surface: str) -> int:
+        """表記を忘れる。消した回数を返す。
+
+        表記の記録（語の芯）は、芯がその表記の中にあるものを丸ごと消す（付け を忘れると 付（つ）の記録も消える）。
+        """
         n = 0
+        for k in [k for k in self.notation if k[0] in surface]:
+            n += sum(self.notation.pop(k))
+        if is_hiragana(surface):
+            self.kana.pop(surface, None)
         for r in list(self.words):
             n += self.words[r].pop(surface, 0)
         for table in (self.uni, self.bi):
@@ -129,6 +164,7 @@ class UserModel:
             '直前の語との組': len(self.bi),
             '話題の語': len(self.key_count),
             '自分の辞書に足した語': sum(len(c) for c in self.words.values()),
+            '表記を覚えた語の芯': len(self.notation),
         }
 
     def save(self, path: str) -> None:
@@ -137,6 +173,8 @@ class UserModel:
             'uni': {r: enc(c) for r, c in self.uni.items()}, 'words': self.words,
             'bi': [[k[0], k[1], enc(v)] for k, v in self.bi.items()],
             'key_count': self.key_count, 'cooc': self.cooc, 'n_units': self.n_units,
+            'notation': [[k[0], k[1], v[0], v[1]] for k, v in self.notation.items()],
+            'kana': [[r, v[0], v[1]] for r, v in self.kana.items()],
         }
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False)
@@ -153,6 +191,8 @@ class UserModel:
         m.key_count = Counter(d['key_count'])
         m.cooc = defaultdict(Counter, {k: Counter(v) for k, v in d['cooc'].items()})
         m.n_units = d['n_units']
+        m.notation = {(k, r): [a, b] for k, r, a, b in d.get('notation', [])}  # 前の版の記録にはない
+        m.kana = {r: [a, b] for r, a, b in d.get('kana', [])}
         return m
 
 

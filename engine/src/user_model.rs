@@ -6,6 +6,11 @@
 //! - bi    : 直前の語のあとで、その読みにどの表記を選んだか（例：「の」のあとの しよう）
 //! - cooc  : 同じ段落に一緒に出た語の芯（話題の手がかり。例：熱帯魚 と 観賞）
 //! - words : システム辞書にない語（固有名詞・専門用語）。自動で自分の辞書に足す
+//! - notation : 語の芯（漢字の部分とその読み）ごとに、かなと漢字のどちらで書いたか（例：繋（つな）→ かな 6 回）。
+//!   活用形・複合語をまたいで効く（「つなぐ」「つないで」と書いていれば「つながない」もかなに）。
+//!   かなで書いた語の漢字は、形態素解析の正規化した形から知る（「について」の「つい」は「つく」で、付く とは分ける）
+//! - kana  : 読みごとに、ひらがなで書いた語が「漢字のない語」（助詞の「か」・について の「つい」）だったか、
+//!   「漢字のある語をかなで書いたもの」だったか（表記の学習で、ひらがなの候補のどれだけを漢字の語の分と見るかに使う）
 //!
 //! 並びは覚えた順のまま持つ（IndexMap）。候補を足す順・同点のときの順が、実行ごとに変わらないように。
 //! 保存の形（JSON）は Python の試作（ime/user_model.py）と同じなので、どちらで覚えたものも読める。
@@ -20,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyze::{Analyzer, Cls, Token, Unit};
 use crate::dictionary::SystemDictionary;
-use crate::text::{is_digit, sentences, splitlines, word_key};
+use crate::text::{has_kanji, is_digit, is_hiragana, sentences, splitlines, stem, word_key};
 
 /// 文の頭・記号のあと（直前の語の印）。
 pub const BOS: &str = "<BOS>";
@@ -70,6 +75,22 @@ impl Equivalent<Pair> for PairRef<'_> {
 
 pub type Counts = IndexMap<SurfCls, u32>;
 
+/// 表記の回数：(かなで書いた回数, 漢字で書いた回数)。
+pub type Notation = (u32, u32);
+
+/// 表記の記録に使う、語の芯・その読み・かなで書いたか。
+/// 漢字で書いた語は表記から（付け → 付・つ）、かなで書いた語は正規化した形から（つなが → 繋ぐ・つなぐ → 繋・つな）。
+pub fn notation_of(t: &Token) -> Option<(&str, &str, bool)> {
+    let r = t.reading.as_deref()?;
+    if has_kanji(&t.surface) {
+        stem(&t.surface, r).map(|(k, rk)| (k, rk, false))
+    } else if is_hiragana(&t.surface) && has_kanji(&t.lemma) && is_hiragana(&t.base) {
+        stem(&t.lemma, &t.base).map(|(k, rk)| (k, rk, true))
+    } else {
+        None
+    }
+}
+
 pub fn is_number(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| is_digit(c) || matches!(c, ',' | '.' | '，' | '．'))
 }
@@ -91,6 +112,9 @@ pub struct UserModel {
     pub cooc: IndexMap<String, IndexMap<String, u32>>,
     pub n_units: u32,
     pub words: IndexMap<String, IndexMap<String, u32>>,
+    pub notation: IndexMap<Pair, Notation>,
+    /// 読み → (漢字のない語の回数, 漢字のある語をかなで書いた回数)
+    pub kana: IndexMap<String, (u32, u32)>,
 }
 
 /// 覚えた量（evaluate で表示する）。
@@ -106,6 +130,8 @@ pub struct Stats {
     pub keys: usize,
     #[serde(rename = "自分の辞書に足した語")]
     pub words: usize,
+    #[serde(rename = "表記を覚えた語の芯")]
+    pub notation: usize,
 }
 
 fn bump(c: &mut Counts, surface: &str, cls: Cls) {
@@ -160,6 +186,29 @@ impl UserModel {
                 continue;
             };
             bump(entry(&mut self.uni, r), &t.surface, t.cls);
+            let nt = notation_of(t);
+            if is_hiragana(&t.surface) {
+                let c = entry(&mut self.kana, r);
+                if matches!(nt, Some((_, _, true))) {
+                    c.1 += 1;
+                } else {
+                    c.0 += 1;
+                }
+            }
+            if let Some((k, rk, kana)) = nt {
+                let n = match self.notation.get_mut(&PairRef(k, rk)) {
+                    Some(n) => n,
+                    None => {
+                        self.notation.insert(Pair(k.to_string(), rk.to_string()), (0, 0));
+                        self.notation.last_mut().unwrap().1
+                    }
+                };
+                if kana {
+                    n.0 += 1;
+                } else {
+                    n.1 += 1;
+                }
+            }
             let pair = PairRef(&prev, r);
             match self.bi.get_mut(&pair) {
                 Some(c) => bump(c, &t.surface, t.cls),
@@ -244,8 +293,21 @@ impl UserModel {
     // ---- 消す（本人がいつでも消せるように） ---------------------------
 
     /// 表記を忘れる。消した回数を返す。
+    ///
+    /// 表記の記録（語の芯）は、芯がその表記の中にあるものを丸ごと消す（付け を忘れると 付（つ）の記録も消える）。
     pub fn forget(&mut self, surface: &str) -> u64 {
         let mut n = 0u64;
+        self.notation.retain(|k, v| {
+            if surface.contains(k.0.as_str()) {
+                n += v.0 as u64 + v.1 as u64;
+                false
+            } else {
+                true
+            }
+        });
+        if is_hiragana(surface) {
+            self.kana.shift_remove(surface);
+        }
         for c in self.words.values_mut() {
             if let Some(v) = c.shift_remove(surface) {
                 n += v as u64;
@@ -296,6 +358,7 @@ impl UserModel {
             pairs: self.bi.len(),
             keys: self.key_count.len(),
             words: self.words.values().map(|c| c.len()).sum(),
+            notation: self.notation.len(),
         }
     }
 
@@ -310,6 +373,8 @@ impl UserModel {
             key_count: self.key_count.clone(),
             cooc: self.cooc.clone(),
             n_units: self.n_units,
+            notation: self.notation.iter().map(|(k, v)| (k.0.clone(), k.1.clone(), v.0, v.1)).collect(),
+            kana: self.kana.iter().map(|(r, v)| (r.clone(), v.0, v.1)).collect(),
         };
         fs::write(path, serde_json::to_vec(&data)?).with_context(|| format!("{} に保存できません", path.display()))
     }
@@ -337,6 +402,8 @@ impl UserModel {
         m.key_count = d.key_count;
         m.cooc = d.cooc;
         m.n_units = d.n_units;
+        m.notation = d.notation.into_iter().map(|(k, rk, a, b)| (Pair(k, rk), (a, b))).collect();
+        m.kana = d.kana.into_iter().map(|(r, a, b)| (r, (a, b))).collect();
         Ok(m)
     }
 }
@@ -349,6 +416,12 @@ struct Saved {
     key_count: IndexMap<String, u32>,
     cooc: IndexMap<String, IndexMap<String, u32>>,
     n_units: u32,
+    /// [語の芯, その読み, かなで書いた回数, 漢字で書いた回数]（前の版の記録にはない）
+    #[serde(default)]
+    notation: Vec<(String, String, u32, u32)>,
+    /// [読み, 漢字のない語の回数, 漢字のある語をかなで書いた回数]
+    #[serde(default)]
+    kana: Vec<(String, u32, u32)>,
 }
 
 #[cfg(test)]
@@ -378,5 +451,42 @@ mod tests {
         assert!(m.bi.is_empty());
         assert!(!m.key_count.contains_key("観賞"));
         assert!(!m.cooc["熱帯魚"].contains_key("観賞"));
+    }
+
+    fn tok(surface: &str, reading: &str, lemma: &str, base: &str) -> Token {
+        Token {
+            surface: surface.into(),
+            reading: Some(reading.into()),
+            pos: "動詞".into(),
+            content: true,
+            key: word_key(surface).map(str::to_string),
+            cls: Cls::V,
+            lemma: lemma.into(),
+            base: base.into(),
+        }
+    }
+
+    #[test]
+    fn notation() {
+        // 漢字で書いた語は表記から、かなで書いた語は正規化した形から、語の芯を取る
+        assert_eq!(notation_of(&tok("付け", "つけ", "付ける", "付ける")), Some(("付", "つ", false)));
+        assert_eq!(notation_of(&tok("つなが", "つなが", "繋ぐ", "つなぐ")), Some(("繋", "つな", true)));
+        assert_eq!(notation_of(&tok("つい", "つい", "つく", "つく")), None); // について の つい（漢字のない語）
+        let mut m = UserModel::new();
+        let a = [
+            tok("つなが", "つなが", "繋ぐ", "つなぐ"),
+            tok("つい", "つい", "つく", "つく"),
+            tok("付い", "つい", "付く", "付く"),
+        ];
+        m.learn_tokens(&a, &[], &SystemDictionary::empty());
+        assert_eq!(m.notation[&PairRef("繋", "つな")], (1, 0));
+        assert_eq!(m.notation[&PairRef("付", "つ")], (0, 1));
+        assert_eq!(m.kana["つなが"], (0, 1));
+        assert_eq!(m.kana["つい"], (1, 0));
+        m.forget("付き"); // 表記「付き」はないが、芯の「付」はその中にある
+        assert!(!m.notation.contains_key(&PairRef("付", "つ")));
+        assert!(m.notation.contains_key(&PairRef("繋", "つな")));
+        m.forget("つなが");
+        assert!(!m.kana.contains_key("つなが"));
     }
 }
