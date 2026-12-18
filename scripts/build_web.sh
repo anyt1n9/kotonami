@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ブラウザ版を web/dist/ に組み立てる：ページ（web/www）・エンジン（WebAssembly）・辞書・基礎の記録・ライセンスの表示。
 #   web/dist/ をそのまま静的なファイルとして置けば動く（試すなら python3 -m http.server -d web/dist）。
-#   辞書・つながりのコスト・基礎の記録は 1 つの zip（data/kotonami-data.zip、約 26MB）にまとめ、
+#   辞書・つながりのコスト・基礎の記録は 1 つの zip（data/kotonami-data.zip、約 32MB）にまとめ、
 #   ページが読み込むときに広げる。zip にはライセンスの表示（licenses/）も一緒に入れる。
 #   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
 #   基礎の記録がなければ、辞書だけで動くページになる。
