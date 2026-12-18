@@ -19,8 +19,9 @@
 | `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
 | `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
-| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
+| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
 | `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
+| `scripts/tatoeba.py` | Tatoeba の書き出しから、漢字を含む日本語の文と、投稿者ごとの文の数を取り出す（`build_base.sh` が使う） |
 | `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
 | `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
 | `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録の zip・ライセンスの表示） |
@@ -143,6 +144,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 基礎の記録つきの候補・理由・点数と予測変換（調整用 849 句。学習ありとなしの両方。青空文庫を足したあとも） | 点数の最後の桁まで同じ |
 | 一般の文章の話題（文脈）を足したあと（2026-12-18）：変換の結果（調整用 849 句 × 5 条件、Wiki-40B 8,955 句 × 2 条件）、候補・理由・点数と予測変換（調整用 849 句。学習あり・なし・空の記録の 3 通り）、見本 | すべて同じ（点数は最後の桁まで） |
 | 次の語を見るようにしたあと（2026-12-18）：変換の結果（調整用 849 句 × 5 条件、Wiki-40B 8,955 句・6,837 文 × 2 条件）、候補・理由・点数と予測変換（調整用 849 句。3 通り） | すべて同じ（点数は最後の桁まで） |
+| Tatoeba を基礎に足したあと（2026-12-18）：同じもの | すべて同じ（点数は最後の桁まで） |
 
 同じになるように合わせた所：
 
@@ -158,7 +160,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 辞書を読んで見本を動かす | 0.8 秒・最大 183MB | 1.7 秒・最大 653MB（2 回目から。初回は写しを作る） |
 | 1 句の変換 | 0.1〜0.3 ミリ秒 | 1〜3 ミリ秒 |
 | 強さの調整（26 通り） | 24 秒 | 72 秒 |
-| 基礎の記録を読む（88MB。話題の組を足したあと） | +1.7 秒・+211MB（見本全体で 2.5 秒・最大 390MB） | +9.5 秒・+794MB（見本全体で 11 秒・最大 1,412MB） |
+| 基礎の記録を読む（94MB。Tatoeba を足したあと） | +1.7 秒・+234MB（見本全体で 2.5 秒・最大 417MB） | +約 10 秒・+801MB（見本全体で 11 秒・最大 1,454MB） |
 
 ## ライセンス
 
@@ -166,9 +168,10 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 |---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト（`scripts/fetch_data.sh` で取ってくる。リポジトリには入れない） | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン）。全文は取ってきた `data/mozc/LICENSE`・`README.txt` |
 | SudachiDict core（同じく取ってくる） | Apache-2.0。全文は `data/sudachi/LICENSE-2.0.txt` |
-| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b`・使った青空文庫の作品の一覧 `AOZORA-WORKS.tsv` を添えて CC BY-SA 3.0 で |
+| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b`・使った青空文庫の作品の一覧 `AOZORA-WORKS.tsv`・Tatoeba の投稿者の一覧 `TATOEBA-CONTRIBUTORS.tsv` を添えて CC BY-SA 3.0 で |
 | 青空文庫の、著作権の切れた新字新仮名の作品（基礎の記録の、助詞の前の語との組を作る元。GitHub の写しのテキスト版 `aozorahack/aozorabunko_text` を版を決めて取ってきて、作ったら消す） | 著作権の切れた作品は自由に使える（[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)）。作品と、かかわった人がみな著作権フラグ「なし」のものだけを使う。使った作品の作品名・著者・底本・入力者・校正者を `data/base/AOZORA-WORKS.tsv` に残す |
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
+| Tatoeba の日本語の文（基礎の記録の元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録を含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |

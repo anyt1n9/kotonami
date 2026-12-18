@@ -48,6 +48,9 @@ if [ -s "$base/base.tsv" ]; then
   awk -F'\t' -v m="$min" 'NR == 1 || $1 == "n" || $1 == "k" || $1 == "c" || $NF >= m' "$base/base.tsv" > "$tmp/base.tsv"
   cp "$base/LICENSE-wiki40b" "$out/licenses/base-LICENSE-wiki40b.txt"
   cp "$base/AOZORA-WORKS.tsv" "$out/licenses/base-AOZORA-WORKS.txt"
+  if [ -s "$base/TATOEBA-CONTRIBUTORS.tsv" ]; then
+    cp "$base/TATOEBA-CONTRIBUTORS.tsv" "$out/licenses/base-TATOEBA-CONTRIBUTORS.txt"
+  fi
   {
     cat "$base/SOURCE.txt"
     echo
