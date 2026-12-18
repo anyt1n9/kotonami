@@ -12,6 +12,7 @@
 //! 基礎の記録は data/base/base.tsv があれば使う（--base で別のファイル、--no-base で使わない）。
 //! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
+//! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
 
 use std::fs;
 use std::io::Write;
@@ -36,12 +37,13 @@ struct Args {
     no_base: bool,
     conds: String,
     docs: bool,
+    whole: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
-    let (mut no_base, mut conds, mut docs) = (false, "ABCD".to_string(), false);
+    let (mut no_base, mut conds, mut docs, mut whole) = (false, "ABCD".to_string(), false, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -62,6 +64,7 @@ fn parse_args() -> Result<Args> {
             "--no-base" => no_base = true,
             "--conds" => conds = it.next().context("--conds のあとに条件（ABCDE）がありません")?,
             "--docs" => docs = true,
+            "--whole" => whole = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -75,6 +78,7 @@ fn parse_args() -> Result<Args> {
         no_base,
         conds,
         docs,
+        whole,
     })
 }
 
@@ -124,7 +128,7 @@ fn main() -> Result<()> {
         }
         Ok(serde_json::from_value(serde_json::Value::Object(m))?)
     };
-    let test = lines(&test_text, &mut analyzer, args.docs);
+    let test = lines(&test_text, &mut analyzer, args.docs, args.whole);
     let mut collect = Collect::new();
     let c = &mut collect;
     // 条件：(印, 名前, あなたの記録（None は使わない・Some(false) は空の記録・Some(true) は学習した記録）, 変える値, 打ちながら学ぶ)

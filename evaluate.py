@@ -10,8 +10,9 @@
   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
   E 辞書（＋基礎）＋文脈。あなたの記録はまだ空（はじめて使うとき。基礎の話題と文書内の繰り返しだけが効く）
 
-使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs]
+使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs] [--whole]
   --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）
+  --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from ime.engine import Context, Converter, Params
 from ime.user_model import UserModel, prev_marker
 
 BREAK_POS = {'補助記号', '空白', '記号'}
+PUNCT = {'、', '。'}  # whole のとき、句を分けずに読みに入れる
 
 
 def lev(a: str, b: str) -> int:
@@ -41,8 +43,9 @@ def lev(a: str, b: str) -> int:
     return prev[-1]
 
 
-def iter_lines(text: str, analyzer: Analyzer, docs: bool = False):
-    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)。docs なら空の行で文書を分ける。"""
+def iter_lines(text: str, analyzer: Analyzer, docs: bool = False, whole: bool = False):
+    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)。docs なら空の行で文書を分ける。
+    whole なら、句読点で分けずに 1 文（ほかの記号・英数字までのまとまり）を 1 つとして確かめる。"""
     so_far = ''
     for line in text.splitlines():
         if docs and not line.strip():
@@ -63,7 +66,9 @@ def iter_lines(text: str, analyzer: Analyzer, docs: bool = False):
 
             consumed_before = ['']
             for t in analyzer.tokens(sent, 'A'):
-                if t.reading is None or t.pos in BREAK_POS:
+                if whole and cur and t.surface in PUNCT:
+                    t = t._replace(reading=t.surface)
+                elif t.reading is None or t.pos in BREAK_POS:
                     flush()
                     consumed += t.surface
                     consumed_before[0] = consumed
@@ -90,13 +95,13 @@ def load_base(path: str = '', no_base: bool = False):
     return None
 
 
-def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False):
+def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False, whole=False):
     """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
     user = copy.deepcopy(start) if start is not None else None
     conv = Converter(sysdict, user, params, base)
     n = exact = chars = errs = 0
     t0 = time.time()
-    for items, line in iter_lines(test_text, analyzer, docs):
+    for items, line in iter_lines(test_text, analyzer, docs, whole):
         for r, s, ctx_text, prev in items:
             ctx = (Context.from_text(ctx_text, analyzer, params.context_chars)
                    if params.use_context and user is not None else None)
@@ -125,6 +130,7 @@ def main() -> None:
     ap.add_argument('--no-base', action='store_true', help='基礎の記録を使わない')
     ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC。E もある）')
     ap.add_argument('--docs', action='store_true', help='テストの文章を空の行で別の文書に分ける')
+    ap.add_argument('--whole', action='store_true', help='句読点で分けず、1 文ずつ変換して確かめる')
     args = ap.parse_args()
 
     analyzer = Analyzer()
@@ -155,7 +161,7 @@ def main() -> None:
         ('E', 'E A＋文脈（記録は空）', False, {}, False),
     ]
     start = {None: None, False: UserModel(), True: user}
-    rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs)
+    rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs, args.whole)
             for k, label, mine, kv, online in conds if k in args.conds]
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))

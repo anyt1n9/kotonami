@@ -12,6 +12,7 @@
   n  段落の数                （以下は話題：同じ読みの語ごとに、同じ段落に偶然より多く出る語の芯）
   k  語の芯  その語が出た段落の数
   c  語の芯（候補）  文脈の語の芯  両方が出た段落の数
+読むときに、表記ごとの回数（読み・分類をまたいだ u の合計）と、すべての回数の合計も数える（次の語を見るときに使う）。
 """
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ HEADERS = (HEADER, '# kotonami-base 2', '# kotonami-base 1')
 class BaseModel:
     """uni[読み]・bi[(直前の語, 読み)]・tri[(その前の内容語, 助詞, 読み)] は ((表記, 分類, 回数), …)、
     words[読み] は ((表記, 回数), …)。どれもファイルの順。
-    話題：units は段落の数、key_units[語の芯] は出た段落の数、cooc[候補][文脈の語] は両方が出た段落の数。"""
+    話題：units は段落の数、key_units[語の芯] は出た段落の数、cooc[候補][文脈の語] は両方が出た段落の数。
+    freq[表記] は読み・分類をまたいだ回数、total はすべての回数の合計。"""
 
     def __init__(self) -> None:
         self.uni: dict[str, tuple] = {}
@@ -35,6 +37,8 @@ class BaseModel:
         self.units = 0
         self.key_units: dict[str, int] = {}
         self.cooc: dict[str, dict[str, int]] = {}
+        self.freq: dict[str, int] = {}
+        self.total = 0
 
     @staticmethod
     def count(recs: tuple, surface: str, cls: str) -> int:
@@ -42,6 +46,11 @@ class BaseModel:
             if s == surface and c == cls:
                 return n
         return 0
+
+    @staticmethod
+    def count_any(recs: tuple, surface: str) -> int:
+        """表記の回数（分類をまたいだ合計）。"""
+        return sum(n for s, _, n in recs if s == surface)
 
     @classmethod
     def load(cls, path: str | Path) -> 'BaseModel':
@@ -76,4 +85,8 @@ class BaseModel:
         m.bi = {k: tuple(v) for k, v in bi.items()}
         m.tri = {k: tuple(v) for k, v in tri.items()}
         m.words = {k: tuple(v) for k, v in words.items()}
+        for recs in m.uni.values():
+            for s, _, n in recs:
+                m.freq[s] = m.freq.get(s, 0) + n
+                m.total += n
         return m

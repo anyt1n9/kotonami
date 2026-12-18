@@ -44,8 +44,12 @@ pub fn lev(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// 句読点の「、」「。」。whole のとき、句を分けずに読みに入れる（打つときも、文を打ち終えてから変換するので）。
+const PUNCT: [&str; 2] = ["、", "。"];
+
 /// 行ごとに、(その行の句の一覧, 行) を返す。docs なら空の行で文書を分ける（前の文書を文脈にしない）。
-pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool) -> Vec<(Vec<Item>, String)> {
+/// whole なら、句読点で分けずに 1 文（ほかの記号・英数字までのまとまり）を 1 つとして確かめる。
+pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool, whole: bool) -> Vec<(Vec<Item>, String)> {
     let mut out = Vec::new();
     let mut so_far = String::new();
     for line in splitlines(text) {
@@ -73,8 +77,10 @@ pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool) -> Vec<(Vec<Item>,
                 }
                 cur.clear();
             };
-            for t in analyzer.tokens(&sent, Unit::A) {
-                if t.reading.is_none() || BREAK_POS.contains(&t.pos.as_str()) {
+            for mut t in analyzer.tokens(&sent, Unit::A) {
+                if whole && !cur.is_empty() && PUNCT.contains(&t.surface.as_str()) {
+                    t.reading = Some(t.surface.clone());
+                } else if t.reading.is_none() || BREAK_POS.contains(&t.pos.as_str()) {
                     flush(&mut cur, &before, &mut items);
                     consumed.push_str(&t.surface);
                     before = consumed.clone();

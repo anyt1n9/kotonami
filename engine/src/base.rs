@@ -90,6 +90,9 @@ pub struct BaseModel {
     tri: Table,
     words: Table,
     topic: Topic,
+    /// 表記ごとの回数（読み・分類をまたいだ uni の合計。表記の順）と、すべての回数の合計。次の語を見るときに使う
+    freq: Vec<(Span, u32)>,
+    total: u64,
 }
 
 /// 基礎の記録の大きさ。
@@ -356,6 +359,11 @@ impl<'a> Counts<'a> {
         self.recs.iter().find(|r| r.cls == cls && self.m.str(r.s) == surface).map_or(0, |r| r.n)
     }
 
+    /// 表記の回数（分類をまたいだ合計）。
+    pub fn get_any(&self, surface: &str) -> u32 {
+        self.recs.iter().filter(|r| self.m.str(r.s) == surface).map(|r| r.n).sum()
+    }
+
     /// (表記, 回数) を順に。
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, u32)> + '_ {
         let m: &'a BaseModel = self.m;
@@ -392,6 +400,16 @@ impl BaseModel {
     /// システム辞書にない名詞（表記ごとの回数。分類はいつも名詞）。
     pub fn words(&self, reading: &str) -> Option<Counts<'_>> {
         self.find(&self.words, reading, "", "")
+    }
+
+    /// 表記の回数（読み・分類をまたいだ合計。記録になければ 0）。
+    pub fn surface_count(&self, surface: &str) -> u32 {
+        self.freq.binary_search_by(|x| self.str(x.0).cmp(surface)).map_or(0, |i| self.freq[i].1)
+    }
+
+    /// すべての語の回数の合計。
+    pub fn total_count(&self) -> u64 {
+        self.total
     }
 
     /// 話題：段落の数（話題の表がなければ 0）。
@@ -541,6 +559,14 @@ impl BaseModel {
             m.topic.ctx.push((k, c));
         }
         m.topic.df = df;
+        // 表記ごとの回数（同じ文字列は同じ Span なので、場所で数える）
+        let mut freq: HashMap<u32, (Span, u32)> = HashMap::new();
+        for r in &m.uni.recs {
+            freq.entry(r.s.off).or_insert((r.s, 0)).1 += r.n;
+            m.total += r.n as u64;
+        }
+        m.freq = freq.into_values().collect();
+        m.freq.sort_unstable_by(|x, y| st(x.0).cmp(st(y.0)));
         m.topic.df.shrink_to_fit();
         m.topic.targets.shrink_to_fit();
         m.topic.ctx.shrink_to_fit();
@@ -619,6 +645,7 @@ mod tests {
         m.uni.entry("さら".into()).or_default().insert(SurfCls("皿".into(), Cls::N), 5);
         m.uni.get_mut("さら").unwrap().insert(SurfCls("更".into(), Cls::ADV), 9);
         m.uni.entry("あ".into()).or_default().insert(SurfCls("亜".into(), Cls::N), 2);
+        m.uni.entry("ざら".into()).or_default().insert(SurfCls("皿".into(), Cls::N), 1);
         m.bi.entry(Pair("の".into(), "さら".into())).or_default().insert(SurfCls("皿".into(), Cls::N), 4);
         m.words.entry("しょうでんりょく".into()).or_default().insert("省電力".into(), 7);
         let dir = std::env::temp_dir().join(format!("kotonami-base-test-{}", std::process::id()));
@@ -668,7 +695,11 @@ mod tests {
         let c = b.tri("肩", "を", "いためる").unwrap();
         assert_eq!((c.get("痛める", Cls::V), c.get("傷める", Cls::V)), (6, 0));
         assert!(b.tri("野菜", "を", "いため").is_none());
-        assert_eq!(b.sizes(), Sizes { readings: 2, pairs: 1, triples: 2, words: 1, topic_keys: 2, topic_pairs: 2 });
+        // 表記ごとの回数は読みをまたいで足す（さら・ざら の 皿）
+        assert_eq!((b.surface_count("皿"), b.surface_count("更"), b.surface_count("鉢")), (6, 9, 0));
+        assert_eq!(b.total_count(), 17);
+        assert_eq!(b.bi("の", "さら").unwrap().get_any("皿"), 4);
+        assert_eq!(b.sizes(), Sizes { readings: 3, pairs: 1, triples: 2, words: 1, topic_keys: 2, topic_pairs: 2 });
         assert_eq!((b.topic_units(), b.key_units("観賞"), b.key_units("映画"), b.key_units("水槽")), (6, 3, 3, 0));
         assert_eq!(
             (b.cooc("観賞", "熱帯魚"), b.cooc("鑑賞", "映画"), b.cooc("観賞", "映画"), b.cooc("映画", "鑑賞")),

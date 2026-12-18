@@ -15,6 +15,7 @@
   - 話題（topic）     : 文脈の語 1 つ 1 つについて、あなたの過去の文章でその候補と同じ段落に
                         「偶然より出やすいか・出にくいか」を足し合わせる（単純ベイズ。記録の少ない候補は中立に）
   - 文脈（基礎の話題）: 同じことを一般の文章で（熱帯魚の話なら 観賞、映画の話なら 鑑賞）。はじめて書く話題でも効く
+  - 次の語（基礎）    : 候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所、医師 を より 意思 を 伝える）
   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 
 区切り方まで学習で動かすと、辞書のコストは品詞ごとに基準が違う（助詞・接尾語はコスト 0 など）ため、
@@ -64,6 +65,10 @@ class Params:
     base_cap_tri: float = 40.0  # 同上の回数の上限
     w_base_topic: float = 1.0  # 基礎の話題（一般の文章で、文脈の語が候補と同じ段落に偶然より出やすいか）の強さ。0 なら使わない
     base_topic_cap: float = 5.0  # 基礎の話題：1 語の対数比の上限（まれな語どうしの組が強く効きすぎないように）
+    w_next: float = 0.5        # 次の語：一般の文章で、候補のあとに次の区切りの語が出やすいか（対数比）の強さ。0 なら使わない
+    next_kappa: float = 50.0   # 次の語：回数の少ない候補を中立に寄せる強さ
+    next_cap: float = 3.0      # 次の語：対数比の上限（下限はその負）
+    next_func: float = 0.0     # 次の語が助詞・助動詞などの機能語のとき、その語との組に掛ける重み（その次の語との組には掛けない）
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
@@ -118,6 +123,9 @@ class _Scorer:
         base_topic = bool(self.p.w_base_topic) and self.base is not None and self.base.units > 0
         self.ctx = ctx if (ctx and self.p.use_context and (conv.user or base_topic)) else None
         self.local: list[str] = []  # 同じ読みの中のほかの区切りの語の芯（話題だけに使う）
+        # 次の区切り（1 回目に選んだ表記）：(読み, 表記, 分類)。その次の区切りの (読み, 表記) も（次が助詞のときに使う）
+        self.next: Optional[tuple] = None
+        self.next2: Optional[tuple] = None
         self._topic: dict[str, float] = {}
         self._base_topic: dict[str, float] = {}
         self._ents: dict[str, list] = {}
@@ -176,6 +184,45 @@ class _Scorer:
         elif len(ents) > self.p.lattice_limit:
             ents = ents[: self.p.lattice_limit]
         return ents
+
+    def uses_next(self) -> bool:
+        """次の語を見るか（基礎の記録があって、強さが 0 でないとき）。"""
+        return bool(self.p.w_next) and self.base is not None and self.base.total > 0
+
+    def next_lr(self, c: str) -> float:
+        """次の語：候補 c のあとに次の区切りの語が出やすいかの対数比（一般の文章で数えた組から）。
+
+        log( P(次の語 | c) / P(次の語) )。P(次の語 | c) = (c のあとに出た回数 + κ P(次の語)) / (c の回数 + κ)。
+        次の語が助詞なら、さらにその次の語について log( P(その次 | c 助詞) / P(その次 | 助詞) ) を足す。
+        組の記録がなければ（数えた回数が少なくて残していない）中立の 0。それぞれ ±next_cap まで。
+        """
+        b = self.base
+        if b is None or self.next is None:
+            return 0.0
+        r1, s1, cls1 = self.next
+        k, cap = self.p.next_kappa, self.p.next_cap
+        total = b.total
+        nc, n1 = b.freq.get(c, 0), b.freq.get(s1, 0)
+        if not nc or not n1 or total <= 0:
+            return 0.0
+        p1 = n1 / total
+        recs = b.bi.get((c, r1))
+        c1 = BaseModel.count_any(recs, s1) if recs else 0
+        if not c1:
+            return 0.0
+        wf = 1.0 if cls1 in CONTENT_CLASSES else self.p.next_func
+        v = wf * max(-cap, min(cap, math.log((c1 + k * p1) / (nc + k) / p1)))
+        if cls1 == 'P' and self.next2 is not None:
+            r2, s2 = self.next2
+            recs = b.tri.get((c, s1, r2))
+            c12 = BaseModel.count_any(recs, s2) if recs else 0
+            n2 = b.freq.get(s2, 0)
+            if c12 and n2:
+                p2 = n2 / total
+                recs = b.bi.get((s1, r2))
+                p21 = ((BaseModel.count_any(recs, s2) if recs else 0) + k * p2) / (n1 + k)
+                v += max(-cap, min(cap, math.log((c12 + k * p21) / (c1 + k) / p21)))
+        return v
 
     def set_local(self, keys: list[str]) -> None:
         """同じ読みの中のほかの区切りの語の芯を変える（話題の計算を覚え直す）。"""
@@ -351,18 +398,35 @@ class _Scorer:
             keyed = {s: word_key(s) for s in elig}
             keyed = {s: k for s, k in keyed.items() if k}
         final = {s: -T * math.log(max(p[s], 1e-300)) for s in scored}
+        if self.next is not None and self.uses_next():
+            # 次の語：候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所）。
+            # 送りがなだけが違う候補・ひらがなの候補は、話題と同じく確率の重みで平均する（書き方は次の語では決めない）
+            nk = {s: word_key(s) for s in elig}
+            nk = {s: k for s, k in nk.items() if k}
+            if len(nk) >= 2:
+                raw = {s: self.p.w_next * self.next_lr(s) for s in nk}
+                nv = skeleton_avg(nk, raw, p)
+                nmax = max(nv.values())
+                # 理由の欄：次の語（次が助詞なら、助詞とその次の語）の前
+                if self.next[2] == 'P' and self.next2 is not None:
+                    label = f'「{self.next[1]}{self.next2[1]}」の前'
+                else:
+                    label = f'「{self.next[1]}」の前'
+                for s in nk:
+                    final[s] -= T * nv[s]
+                    if nv[s] > 0 and nv[s] == nmax:
+                        why[s].append(label)
+                if r in scored:
+                    pw = sum(p[s] for s in nk)
+                    if pw > 0:
+                        final[r] -= T * sum(p[s] * nv[s] for s in nk) / pw
         if len(keyed) >= 2:
             # 話題は、あなたの記録の分と基礎の分を重みをつけて足したもの
             t = {s: self.p.w_topic * self.topic(k) for s, k in keyed.items()}
             raw = {s: self.p.w_base_topic * self.base_topic(k) for s, k in keyed.items()}
             # 送りがなだけが違う候補（受け付け・受付）は同じ語の書き方の違いなので、どちらで書くかは基礎の話題では決めない。
             # 骨組みが同じ候補どうしは、基礎の話題を確率の重みで平均したものにする
-            sk = {s: skeleton(k) for s, k in keyed.items()}
-            b = {}
-            for s in keyed:
-                g = [x for x in keyed if sk[x] == sk[s]]
-                pw = sum(p[x] for x in g)
-                b[s] = raw[s] if len(g) == 1 or pw <= 0 else sum(p[x] * raw[x] for x in g) / pw
+            b = skeleton_avg(keyed, raw, p)
             c = {s: self.ctx.weights.get(k, 0.0) for s, k in keyed.items()}
             tmax, bmax, cmax = max(t.values()), max(b.values()), max(c.values())
             for s in keyed:
@@ -387,6 +451,18 @@ class _Scorer:
         return [Candidate(s, v, scored[s][1], '・'.join(why[s]), scored[s][2]) for s, v in ranked]
 
 
+def skeleton_avg(keyed: dict, raw: dict, p: dict) -> dict:
+    """送りがなだけが違う候補（骨組みが同じ候補。受け付け・受付）どうしは、値 raw を確率 p の重みで平均したものにする。
+    keyed：候補 → 語の芯。"""
+    sk = {s: skeleton(k) for s, k in keyed.items()}
+    out = {}
+    for s in keyed:
+        g = [x for x in keyed if sk[x] == sk[s]]
+        pw = sum(p[x] for x in g)
+        out[s] = raw[s] if len(g) == 1 or pw <= 0 else sum(p[x] * raw[x] for x in g) / pw
+    return out
+
+
 class Converter:
     def __init__(self, sysdict: SystemDictionary, user: Optional[UserModel] = None,
                  params: Optional[Params] = None, base: Optional[BaseModel] = None) -> None:
@@ -403,13 +479,18 @@ class Converter:
         path, rd, lid = self._segment(sc, reading)
         # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         # 話題の手がかりにする（その区切り自身の語は入れない）
-        passes = 2 if sc.ctx and len(path) >= 2 else 1
+        # 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
+        passes = 2 if (sc.ctx or sc.uses_next()) and len(path) >= 2 else 1
         keys: list = []
+        first: list = []
         for ps in range(passes):
             segs = []
             prev_rid, prev_surface, prev2 = 0, prev, ''   # 直前の語と、その前の語（はじめは無い）
             for k, nd in enumerate(path):
-                if ps == 1:
+                if ps == 1 and sc.uses_next():
+                    sc.next = first[k + 1] if k + 1 < len(first) else None
+                    sc.next2 = first[k + 2][:2] if k + 2 < len(first) else None
+                if ps == 1 and sc.ctx:
                     local: list[str] = []
                     for j, x in enumerate(keys):
                         if j != k and x and x not in local:
@@ -420,6 +501,7 @@ class Converter:
                 segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
                 prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
             if ps == 0 and passes == 2:
+                first = [(sg.reading, sg.surface, sg.candidates[0].cls) for sg in segs]
                 keys = [word_key(sg.candidates[0].surface) if sg.candidates[0].cls in CONTENT_CLASSES else None
                         for sg in segs]
         return segs
