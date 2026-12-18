@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["engine"]
+members = ["engine", "web"]
 
 [profile.release]
 debug = "line-tables-only"
+
+# ブラウザ版（scripts/build_web.sh）：小さく速く。デバッグ情報は入れない
+[profile.web]
+inherits = "release"
+debug = false
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

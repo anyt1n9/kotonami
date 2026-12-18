@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# ブラウザ版を web/dist/ に組み立てる：ページ（web/www）・エンジン（WebAssembly）・辞書・基礎の記録・ライセンスの表示。
+#   web/dist/ をそのまま静的なファイルとして置けば動く（試すなら python3 -m http.server -d web/dist）。
+#   辞書・つながりのコスト・基礎の記録は 1 つの zip（data/kotonami-data.zip、約 26MB）にまとめ、
+#   ページが読み込むときに広げる。zip にはライセンスの表示（licenses/）も一緒に入れる。
+#   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
+#   基礎の記録がなければ、辞書だけで動くページになる。
+# 先に scripts/fetch_data.sh（辞書）と、使うなら scripts/build_base.sh（基礎の記録）を動かしておく。
+# rustup・cargo・python3 を使う。
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+min="${MIN:-10}"
+out=web/dist
+mozc=data/mozc
+base=data/base
+
+[ -s "$mozc/dictionary00.txt" ] || { echo "辞書がありません。先に scripts/fetch_data.sh を動かしてください" >&2; exit 1; }
+
+rustup target add wasm32-unknown-unknown >/dev/null
+cargo build -p kotonami-web --target wasm32-unknown-unknown --profile web
+
+rm -rf "$out"
+mkdir -p "$out/data" "$out/licenses"
+cp web/www/* "$out/"
+cp target/wasm32-unknown-unknown/web/kotonami_web.wasm "$out/kotonami.wasm"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# 辞書：10 個のファイルを 1 つにつなぐ（awk 1 で、どのファイルも行の終わりで終わるようにする）
+for i in 0 1 2 3 4 5 6 7 8 9; do awk 1 "$mozc/dictionary0$i.txt"; done > "$tmp/dict.txt"
+cp "$mozc/id.def" "$tmp/id.def"
+cp "$mozc/LICENSE" "$out/licenses/mozc-LICENSE.txt"
+cp "$mozc/README.txt" "$out/licenses/mozc-README.txt"
+
+# つながりのコスト：数の並び（1 つ目が品詞の数）を i16（リトルエンディアン）の並びにする
+python3 - "$mozc/connection_single_column.txt" "$tmp/conn.bin" <<'PY'
+import array, sys
+a = array.array('h', (int(v) for v in open(sys.argv[1], encoding='ascii').read().split()))
+if sys.byteorder != 'little':
+    a.byteswap()
+open(sys.argv[2], 'wb').write(a.tobytes())
+PY
+
+if [ -s "$base/base.tsv" ]; then
+  # 1 行目（形式の印）と、回数（最後の欄）が min 以上の行だけを残す
+  awk -F'\t' -v m="$min" 'NR == 1 || $NF >= m' "$base/base.tsv" > "$tmp/base.tsv"
+  cp "$base/LICENSE-wiki40b" "$out/licenses/base-LICENSE-wiki40b.txt"
+  cp "$base/AOZORA-WORKS.tsv" "$out/licenses/base-AOZORA-WORKS.txt"
+  {
+    cat "$base/SOURCE.txt"
+    echo
+    echo "ブラウザ版（data/kotonami-data.zip の base.tsv）は、この base.tsv から、さらに回数が $min より少ない行を捨てたもの（kotonami の scripts/build_web.sh）。"
+    echo "版：$(cat "$base/VERSION")"
+  } > "$out/licenses/base-SOURCE.txt"
+else
+  echo "（基礎の記録 $base/base.tsv がないので、辞書だけで動くページにします）" >&2
+fi
+
+# エンジン（WebAssembly）に入っている部品（kotonami 自身を除く）。ライセンスの全文を 1 つのファイルにまとめる
+python3 - "$out" <<'PY'
+import json, os, subprocess, sys
+out = sys.argv[1]
+tree = subprocess.run(['cargo', 'tree', '-p', 'kotonami-web', '--target', 'wasm32-unknown-unknown', '-e', 'normal',
+                       '--prefix', 'none', '-f', '{p}'], capture_output=True, text=True, check=True).stdout
+want = set()
+for line in tree.splitlines():
+    f = line.split()
+    if len(f) >= 2 and not f[0].startswith('kotonami'):
+        want.add((f[0], f[1].lstrip('v')))
+meta = json.loads(subprocess.run(['cargo', 'metadata', '--format-version', '1'], capture_output=True, text=True,
+                                 check=True).stdout)
+parts = ['kotonami のブラウザ版のエンジン（kotonami.wasm）に入っている、ほかの人が作った部品と、そのライセンス。\n']
+for p in sorted(meta['packages'], key=lambda p: p['name']):
+    if (p['name'], p['version']) not in want:
+        continue
+    d = os.path.dirname(p['manifest_path'])
+    names = sorted(os.listdir(d))
+    pick = [n for n in ('LICENSE-MIT', 'LICENSE-MIT.md', 'LICENSE', 'LICENSE.md', 'LICENSE-ZLIB.md', 'LICENSE-APACHE')
+            if n in names][:1]
+    extra = [n for n in names if n in ('LICENSE-UNICODE', 'COPYRIGHT', 'NOTICE')]
+    if not pick:
+        sys.exit(f"{p['name']} のライセンスのファイルが見つかりません")
+    parts.append('=' * 72 + f"\n{p['name']} {p['version']}（{p['license']}）{p.get('repository') or ''}\n" + '=' * 72)
+    for n in pick + extra:
+        parts.append(open(os.path.join(d, n), encoding='utf-8').read().strip() + '\n')
+with open(os.path.join(out, 'licenses', 'engine-THIRD-PARTY.txt'), 'w', encoding='utf-8') as fh:
+    fh.write('\n'.join(parts))
+PY
+
+# zip にまとめる（ページが読み込む順に。ライセンスの表示も入れる）と、ページが読む目録（manifest.json）
+python3 - "$tmp" "$out" <<'PY'
+import json, os, sys, zipfile
+tmp, out = sys.argv[1:]
+z = os.path.join(out, 'data', 'kotonami-data.zip')
+names = [n for n in ('id.def', 'conn.bin', 'dict.txt', 'base.tsv') if os.path.exists(os.path.join(tmp, n))]
+files = [(n, os.path.join(tmp, n)) for n in names]
+lic = os.path.join(out, 'licenses')
+files += [('licenses/' + n, os.path.join(lic, n)) for n in sorted(os.listdir(lic))]
+with zipfile.ZipFile(z, 'w') as zf:
+    for n, p in files:
+        info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))  # 中身が同じなら同じ zip になるように
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with open(p, 'rb') as fh:
+            zf.writestr(info, fh.read(), compresslevel=9)
+with open(os.path.join(out, 'data', 'manifest.json'), 'w', encoding='utf-8') as fh:
+    json.dump({'data': 'data/kotonami-data.zip', 'bytes': os.path.getsize(z), 'files': names}, fh, ensure_ascii=False)
+PY
+
+ls -l "$out/data" "$out/kotonami.wasm"
+echo "done: $out（試すなら python3 -m http.server -d $out）"

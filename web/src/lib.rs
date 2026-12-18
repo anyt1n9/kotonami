@@ -1,0 +1,446 @@
+//! kotonami のブラウザ版：エンジンを WebAssembly にして、ページ（www/app.js）から JSON の命令で使う。
+//!
+//! 形態素解析（Sudachi）は大きすぎるので入れない。学ぶのは、確定した変換の結果（区切り・表記・品詞）からだけ。
+//! 文脈（話題・文書に既出）も、この段落で確定した語から作る。打った文章も学習も、ブラウザの外には出ない。
+//!
+//! ページとのやりとり（wasm32 の関数。文字は UTF-8）：
+//! - `kn_alloc(len) -> ptr`：len バイトの置き場を作る（中身は 0）。ページが書き込んで、次の関数に渡す
+//! - `kn_put(kind, ptr, len) -> len`：データを渡す（0 = id.def、1 = 辞書、2 = つながりのコスト（i16 の並び）、3 = 基礎の記録）。
+//!   辞書の 3 つがそろったところで辞書を組み立てる。置き場はここで引き取る。答え（JSON）の長さを返す
+//! - `kn_call(ptr, len) -> len`：JSON の命令 {"cmd": …} を実行し、答え（JSON）の長さを返す。命令の置き場は引き取る
+//! - `kn_result() -> ptr`：直前の答えの置き場
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use anyhow::{bail, Context as _, Result};
+use kotonami_engine::base::BaseModel;
+use kotonami_engine::dictionary::SystemDictionary;
+use kotonami_engine::engine::{Candidate, Context, Converter, Params, Segment};
+use kotonami_engine::romaji::{leftover, to_kana};
+use kotonami_engine::text::has_kanji;
+use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, UserModel, BOS, NUM};
+use serde_json::{json, Value};
+
+/// 変換で返す候補の数（ページは 9 つずつ見せる）。
+const N_CANDS: usize = 27;
+/// 予測変換で返す数。
+const N_PRED: usize = 6;
+
+/// 確定した 1 区切り（候補から選んだもの）。
+#[derive(Clone)]
+struct Seg {
+    reading: String,
+    surface: String,
+    cls: kotonami_engine::analyze::Cls,
+    kanji: Option<String>,
+}
+
+/// この段落で確定した 1 回分（変換して確定した文字列）。
+struct Chunk {
+    text: String,
+    /// 取り消したときに入力に戻す読み
+    reading: String,
+    segs: Vec<Seg>,
+    /// 話題の手がかり（語の芯）
+    keys: Vec<String>,
+    learned: bool,
+}
+
+#[derive(Default)]
+struct State {
+    id_def: Option<String>,
+    dict: Option<String>,
+    conn: Option<Vec<i16>>,
+    sys: Option<SystemDictionary>,
+    base: Option<BaseModel>,
+    user: UserModel,
+    /// この段落で学ぶ前の学習（段落の中の確定を取り消すときに、ここから学び直す）
+    snap: Option<UserModel>,
+    params: Params,
+    learn: bool,
+    use_base: bool,
+    para: Vec<Chunk>,
+    /// 直前の変換の結果（確定するときに番号で選ぶ）
+    last: Vec<Segment>,
+    /// 直前の予測変換の結果（候補と読み）
+    last_pred: Vec<(Candidate, String)>,
+    /// 前回の保存から学習が変わったか
+    dirty: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State { learn: true, use_base: true, ..Default::default() });
+    static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn kn_alloc(len: usize) -> *mut u8 {
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
+}
+
+/// kn_alloc で作った置き場を引き取る。
+///
+/// # Safety
+/// ptr・len は kn_alloc が返したもの・渡した長さで、まだ引き取っていないこと。
+unsafe fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
+    Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)).into_vec()
+}
+
+/// # Safety
+/// ptr・len は kn_alloc が返したもの・渡した長さ。
+#[no_mangle]
+pub unsafe extern "C" fn kn_put(kind: u32, ptr: *mut u8, len: usize) -> usize {
+    let bytes = take(ptr, len);
+    let out = STATE.with_borrow_mut(|st| st.put(kind, bytes)).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+    set_result(&out)
+}
+
+/// # Safety
+/// ptr・len は kn_alloc が返したもの・渡した長さ。
+#[no_mangle]
+pub unsafe extern "C" fn kn_call(ptr: *mut u8, len: usize) -> usize {
+    let bytes = take(ptr, len);
+    let out = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(cmd) => STATE.with_borrow_mut(|st| st.call(&cmd)).unwrap_or_else(|e| json!({"error": format!("{e:#}")})),
+        Err(e) => json!({"error": format!("命令が JSON ではありません：{e}")}),
+    };
+    set_result(&out)
+}
+
+#[no_mangle]
+pub extern "C" fn kn_result() -> *const u8 {
+    RESULT.with_borrow(|r| r.as_ptr())
+}
+
+fn set_result(v: &Value) -> usize {
+    RESULT.with_borrow_mut(|r| {
+        *r = serde_json::to_vec(v).unwrap_or_default();
+        r.len()
+    })
+}
+
+/// 打っている途中の見せ方：最後の n は、まだ「な行」になるかもしれないので n のまま見せる（kan → かn）。
+pub fn display_kana(raw: &str) -> String {
+    let full = to_kana(raw);
+    if let Some(head) = raw.strip_suffix(['n', 'ｎ']) {
+        let h = to_kana(head);
+        if format!("{h}ん") == full {
+            return format!("{h}n");
+        }
+    }
+    full
+}
+
+/// 区切りの候補から、ひらがなを選んだときの「漢字で書いた形」（一番上の漢字の候補）。
+fn kanji_of(seg: &Segment) -> Option<String> {
+    seg.candidates.iter().find(|c| has_kanji(&c.surface)).map(|c| c.surface.clone())
+}
+
+/// 理由を、ページに出す言葉にする（文の頭・数字の印を言葉に）。
+fn why_text(why: &str) -> String {
+    why.replace(&format!("「{BOS}」のあと"), "文の頭").replace(&format!("「{NUM}」のあと"), "数のあと")
+}
+
+fn cand_json(c: &Candidate) -> Value {
+    json!({"s": c.surface, "why": why_text(&c.why)})
+}
+
+/// 予測に使う読み。打ちかけのローマ字が最後にあれば（かんsh）、まだ読みが決まらないので Err（前の予測のまま）。
+/// 読めない字があれば Ok(None)。
+fn predict_prefix(raw: &str) -> Result<Option<String>, ()> {
+    let kana = to_kana(raw);
+    if kana.ends_with(|c: char| c.is_ascii_alphabetic() || c == '\'') {
+        return Err(());
+    }
+    Ok((!kana.is_empty() && leftover(&kana).is_none()).then_some(kana))
+}
+
+impl State {
+    fn put(&mut self, kind: u32, bytes: Vec<u8>) -> Result<Value> {
+        let text = |b: Vec<u8>| String::from_utf8(b).context("UTF-8 ではありません");
+        match kind {
+            0 => self.id_def = Some(text(bytes)?),
+            1 => self.dict = Some(text(bytes)?),
+            2 => {
+                if !bytes.len().is_multiple_of(2) {
+                    bail!("つながりのコストの大きさが奇数です");
+                }
+                self.conn = Some(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect());
+            }
+            3 => {
+                let t = text(bytes)?;
+                self.base = Some(BaseModel::parse(&t)?);
+                let s = self.base.as_ref().unwrap().sizes();
+                return Ok(json!({"base": {"readings": s.readings, "pairs": s.pairs, "triples": s.triples}}));
+            }
+            _ => bail!("知らないデータの種類です：{kind}"),
+        }
+        if self.id_def.is_some() && self.dict.is_some() && self.conn.is_some() {
+            let (id_def, dict, conn) =
+                (self.id_def.take().unwrap(), self.dict.take().unwrap(), self.conn.take().unwrap());
+            self.sys = Some(SystemDictionary::from_parts(&id_def, &[dict], conn)?);
+            return Ok(json!({"dict": true}));
+        }
+        Ok(json!({}))
+    }
+
+    fn sys(&self) -> Result<&SystemDictionary> {
+        self.sys.as_ref().context("辞書がまだ読み込まれていません")
+    }
+
+    fn para_text(&self) -> String {
+        self.para.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    /// この段落で確定した語から、文脈（話題の手がかりと、その位置）を作る。
+    fn context(&self) -> Context {
+        let n: i64 = self.para.iter().map(|c| c.text.chars().count() as i64).sum();
+        let from = n - self.params.context_chars as i64;
+        let mut keys = Vec::new();
+        let mut pos = 0i64;
+        for c in &self.para {
+            pos += c.text.chars().count() as i64;
+            if pos > from {
+                keys.extend(c.keys.iter().map(|k| (k.clone(), pos)));
+            }
+        }
+        Context::from_keys(&keys, n)
+    }
+
+    fn converter(&self) -> Result<Converter<'_>> {
+        // 学ばない設定でも、覚えたものは変換に使う
+        Ok(Converter::new(self.sys()?, Some(&self.user), self.params.clone()).with_base(if self.use_base {
+            self.base.as_ref()
+        } else {
+            None
+        }))
+    }
+
+    /// 確定した区切りを、この段落に足す（学ぶ設定なら学ぶ）。
+    fn push(&mut self, text: String, reading: String, segs: Vec<Seg>) -> Result<()> {
+        let conf: Vec<Confirmed> = segs
+            .iter()
+            .map(|s| Confirmed { reading: &s.reading, surface: &s.surface, cls: s.cls, kanji: s.kanji.as_deref() })
+            .collect();
+        let keys: Vec<String> = {
+            let mut seen = HashSet::new();
+            tokens_of(&conf)
+                .into_iter()
+                .filter(|t| t.content)
+                .filter_map(|t| t.key)
+                .filter(|k| seen.insert(k.clone()))
+                .collect()
+        };
+        let learned = self.learn && !segs.is_empty();
+        if learned {
+            if self.snap.is_none() {
+                self.snap = Some(self.user.clone());
+            }
+            let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
+            self.user.learn_segments(&conf, sys);
+            self.dirty = true;
+        }
+        drop(conf);
+        self.para.push(Chunk { text, reading, segs, keys, learned });
+        Ok(())
+    }
+
+    /// 段落を閉じる：この段落の話題の手がかりを、話題の記録に入れる。
+    fn close_para(&mut self) {
+        let keys: Vec<String> = self.para.iter().filter(|c| c.learned).flat_map(|c| c.keys.iter().cloned()).collect();
+        if !keys.is_empty() {
+            self.user.learn_keys(keys);
+            self.dirty = true;
+        }
+        self.para.clear();
+        self.snap = None;
+    }
+
+    /// 段落の最後の確定を取り消す（学んでいたら、学ぶ前に戻す）。
+    fn undo(&mut self) -> Result<Value> {
+        let Some(c) = self.para.pop() else {
+            return Ok(json!({"none": true}));
+        };
+        if c.learned {
+            let snap = self.snap.as_ref().context("段落の始めの学習がありません")?;
+            self.user = snap.clone();
+            let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
+            for p in self.para.iter().filter(|p| p.learned) {
+                let conf: Vec<Confirmed> = p
+                    .segs
+                    .iter()
+                    .map(|s| Confirmed {
+                        reading: &s.reading,
+                        surface: &s.surface,
+                        cls: s.cls,
+                        kanji: s.kanji.as_deref(),
+                    })
+                    .collect();
+                self.user.learn_segments(&conf, sys);
+            }
+            self.dirty = true;
+        }
+        Ok(json!({"text": c.text, "reading": c.reading}))
+    }
+
+    /// 学習を差し替えたあと：この段落の確定は、もう取り消しても学習を戻さない。
+    fn forget_para_learning(&mut self) {
+        for c in self.para.iter_mut() {
+            c.learned = false;
+        }
+        self.snap = None;
+        self.dirty = true;
+    }
+
+    fn call(&mut self, cmd: &Value) -> Result<Value> {
+        let name = cmd["cmd"].as_str().context("cmd がありません")?;
+        let s = |k: &str| cmd[k].as_str().unwrap_or("");
+        Ok(match name {
+            "kana" => {
+                let raw = s("raw");
+                let kana = to_kana(raw);
+                json!({"show": display_kana(raw), "kana": kana, "bad": leftover(&kana)})
+            }
+            "convert" => {
+                let reading = to_kana(s("raw"));
+                if let Some(bad) = leftover(&reading) {
+                    return Ok(json!({"bad": bad, "kana": reading}));
+                }
+                let ctx = self.context();
+                let prev = prev_marker(&self.para_text());
+                let segs = self.converter()?.convert(&reading, Some(&ctx), N_CANDS, prev);
+                let out: Vec<Value> = segs
+                    .iter()
+                    .map(|g| json!({"r": g.reading, "cands": g.candidates.iter().map(cand_json).collect::<Vec<_>>()}))
+                    .collect();
+                self.last = segs;
+                json!({"segs": out})
+            }
+            "predict" => {
+                let reading = match predict_prefix(s("raw")) {
+                    Err(()) => return Ok(json!({"keep": true})),
+                    Ok(None) => {
+                        self.last_pred.clear();
+                        return Ok(json!({"preds": []}));
+                    }
+                    Ok(Some(r)) => r,
+                };
+                let ctx = self.context();
+                let prev = prev_marker(&self.para_text());
+                self.last_pred = self.converter()?.predict_full(&reading, Some(&ctx), N_PRED, prev);
+                let out: Vec<Value> = self
+                    .last_pred
+                    .iter()
+                    .map(|(c, r)| json!({"s": c.surface, "r": r, "why": why_text(&c.why)}))
+                    .collect();
+                json!({"preds": out})
+            }
+            "confirm" => {
+                // picks：区切りごとに選んだ候補の番号（直前の convert の結果）
+                let picks: Vec<usize> = cmd["picks"]
+                    .as_array()
+                    .context("picks がありません")?
+                    .iter()
+                    .map(|v| v.as_u64().map(|x| x as usize).context("picks は数の並びです"))
+                    .collect::<Result<_>>()?;
+                if picks.len() != self.last.len() {
+                    bail!("区切りの数が合いません（{} / {}）", picks.len(), self.last.len());
+                }
+                let mut segs = Vec::new();
+                for (g, &k) in self.last.iter().zip(&picks) {
+                    let c = g.candidates.get(k).context("候補の番号が範囲の外です")?;
+                    segs.push(Seg {
+                        reading: g.reading.clone(),
+                        surface: c.surface.clone(),
+                        cls: c.cls,
+                        kanji: kanji_of(g),
+                    });
+                }
+                let text: String = segs.iter().map(|g| g.surface.as_str()).collect();
+                let reading: String = segs.iter().map(|g| g.reading.as_str()).collect();
+                self.last.clear();
+                self.push(text.clone(), reading, segs)?;
+                json!({"text": text})
+            }
+            "confirm_pred" => {
+                let i = cmd["i"].as_u64().context("i がありません")? as usize;
+                let (c, r) = self.last_pred.get(i).cloned().context("予測の番号が範囲の外です")?;
+                let seg = Seg { reading: r.clone(), surface: c.surface.clone(), cls: c.cls, kanji: None };
+                self.last_pred.clear();
+                self.push(c.surface.clone(), r, vec![seg])?;
+                json!({"text": c.surface})
+            }
+            "confirm_text" => {
+                // 変換しないで確定する文字（ひらがなのまま・空白など）。学ばない
+                let text = s("text").to_string();
+                self.push(text.clone(), text.clone(), Vec::new())?;
+                json!({"text": text})
+            }
+            "undo" => self.undo()?,
+            "newpara" => {
+                self.close_para();
+                json!({})
+            }
+            "set" => {
+                if let Some(b) = cmd["learn"].as_bool() {
+                    self.learn = b;
+                }
+                if let Some(b) = cmd["base"].as_bool() {
+                    self.use_base = b;
+                }
+                json!({"learn": self.learn, "base": self.use_base, "has_base": self.base.is_some()})
+            }
+            "export" => {
+                self.dirty = false;
+                let bytes = self.user.to_json()?;
+                json!({"model": String::from_utf8(bytes)?})
+            }
+            "import" => {
+                let m = UserModel::from_json(s("model").as_bytes()).context("学習のファイルとして読めません")?;
+                self.user = m;
+                self.forget_para_learning();
+                self.dirty = false;
+                json!({"stats": self.user.stats()})
+            }
+            "forget" => {
+                let w = s("surface").trim();
+                if w.is_empty() {
+                    bail!("消す語がありません");
+                }
+                let n = self.user.forget(w);
+                if let Some(snap) = self.snap.as_mut() {
+                    snap.forget(w);
+                }
+                self.dirty = true;
+                json!({"removed": n})
+            }
+            "reset" => {
+                self.user = UserModel::new();
+                self.forget_para_learning();
+                json!({"stats": self.user.stats()})
+            }
+            "stats" => json!({"stats": self.user.stats(), "dirty": self.dirty, "para": self.para.len()}),
+            _ => bail!("知らない命令です：{name}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display() {
+        assert_eq!(display_kana("kan"), "かn");
+        assert_eq!(display_kana("kann"), "かん");
+        assert_eq!(display_kana("kannn"), "かんn");
+        assert_eq!(display_kana("kana"), "かな");
+        assert_eq!(display_kana("n"), "n");
+        assert_eq!(display_kana("kasaq"), "かさq");
+        assert_eq!(predict_prefix("kansh"), Err(()));
+        assert_eq!(predict_prefix("kansho"), Ok(Some("かんしょ".to_string())));
+        assert_eq!(predict_prefix("kaqsa"), Ok(None));
+        assert_eq!(why_text("頻度 1・「<BOS>」のあと 2"), "頻度 1・文の頭 2");
+    }
+}

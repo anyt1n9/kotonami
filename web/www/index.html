@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kotonami ブラウザ版</title>
+<meta name="claude:search" content="kotonami（言波）のブラウザ版。ローマ字で読みを打って変換すると、確定した結果から書き方を覚え、いま書いている段落の話題に合う漢字を候補の上に出す日本語入力の試作。便箋のような紙に文章を書き、候補の横にその候補が上がった理由（頻度・話題・文書に既出など）が出る。かな漢字変換、IME、予測変換。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=BIZ+UDPGothic:wght@400;700&family=Zen+Old+Mincho:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#ffffff,#0f1724);--ink:light-dark(#1b1d22,#e9e7e2);--sub:light-dark(#5b6170,#a3a9b8);
+  --ai:light-dark(#1f3a64,#9db8e6);--band:light-dark(#1f3a64,#14213a);--bandink:#f4f2ec;
+  --shu:light-dark(#d93a1e,#ff7a5c);--shubg:light-dark(#fde9e4,#3a1d18);
+  --paper:light-dark(#ffffff,#172036);--rule:light-dark(#d7dfeb,#2a3756);--line:light-dark(#e3e6ec,#27324a);--soft:light-dark(#f3f5f9,#131c2e)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "BIZ UDPGothic",system-ui,sans-serif;overflow-x:clip}
+a{color:var(--ai)}
+header{background:var(--band);color:var(--bandink)}
+.wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+header .wrap{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px;padding-block:18px 16px}
+h1{font:700 36px/1.05 "Zen Old Mincho",serif;margin:0}
+h1 small{font-size:18px;font-weight:400;margin-left:8px;opacity:.85}
+header p{margin:0;flex:1 1 360px;opacity:.9}
+main.wrap{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:28px;padding-block:22px 40px}
+@media(max-width:900px){main.wrap{grid-template-columns:minmax(0,1fr)}}
+.desk{position:relative;display:flex;flex-direction:column}
+#paper{position:relative;min-height:340px;padding:14px 22px 36px;background:var(--paper);border:1px solid var(--line);border-radius:6px;
+  background-image:repeating-linear-gradient(to bottom,transparent 0 41px,var(--rule) 41px 42px);background-position:0 14px;
+  font:21px/42px "Zen Old Mincho",serif;cursor:text;outline:none;overflow-wrap:anywhere}
+#paper:focus-visible,#paper.focus{border-color:var(--ai);box-shadow:0 0 0 2px color-mix(in srgb,var(--ai) 35%,transparent)}
+#doc p{margin:0;min-height:42px;white-space:pre-wrap}
+.comp{border-bottom:2px dotted var(--ink)}
+.seg{border-bottom:2px solid var(--sub);margin-right:2px;cursor:pointer}
+.seg.on{border-bottom:3px solid var(--shu);background:var(--shubg)}
+.caret{display:inline-block;width:2px;height:26px;vertical-align:-5px;background:var(--shu);margin-left:1px;visibility:hidden}
+#paper.focus .caret{visibility:visible;animation:blink 1.1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+@media(prefers-reduced-motion:reduce){#paper.focus .caret{animation:none}}
+#key{position:absolute;left:0;top:0;width:2px;height:2px;opacity:0;border:0;padding:0;font-size:16px;pointer-events:none}
+#hint{position:absolute;left:22px;top:14px;color:var(--sub);pointer-events:none}
+#load{position:absolute;inset:0;display:grid;place-content:center;gap:10px;background:color-mix(in srgb,var(--paper) 92%,transparent);border-radius:6px;font:16px/1.5 "BIZ UDPGothic",sans-serif;text-align:center;padding:20px}
+#load[hidden]{display:none}
+.meter{width:min(360px,80vw);height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:0 auto}
+.meter i{display:block;height:100%;width:0;background:var(--ai)}
+#cands{margin-top:12px;border:1px solid var(--line);border-radius:6px;background:var(--soft);min-height:118px;padding:10px 14px}
+#cands h2{font-size:14px;font-weight:400;color:var(--sub);margin:0 0 6px}
+#cands ol{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 14px}
+#cands li{display:flex;align-items:baseline;gap:8px;padding:5px 8px;border-radius:4px;cursor:pointer;min-height:40px}
+#cands li:hover{background:var(--line)}
+#cands li.on{background:var(--shubg);outline:2px solid var(--shu)}
+#cands li b{font-size:13px;color:var(--sub);font-weight:400;width:1em}
+#cands li span{font:20px/1.3 "Zen Old Mincho",serif}
+#cands li small{font-size:13px;color:var(--ai)}
+#cands p{margin:0;color:var(--sub);font-size:15px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+button,.file{font:inherit;font-size:15px;min-height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--ai);background:var(--paper);color:var(--ai);cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+button.main{background:var(--ai);color:var(--bg)}
+button:focus-visible,.file:focus-within,input:focus-visible{outline:3px solid var(--shu);outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+#msg{min-height:1.6em;margin:10px 0 0;color:var(--shu)}
+#ime{margin:10px 0 0;padding:10px 14px;border-left:4px solid var(--shu);background:var(--shubg)}
+#ime[hidden]{display:none}
+aside h2{font:700 20px/1.3 "Zen Old Mincho",serif;margin:0 0 8px}
+aside section{padding:0 0 22px;margin:0 0 22px;border-bottom:1px solid var(--line)}
+aside section:last-child{border:0}
+dl.keys{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0;font-size:15px}
+dl.keys dt{font-weight:700;white-space:nowrap}
+dl.keys dd{margin:0}
+.stats{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 10px}
+.stats b{font:700 26px/1.1 "Zen Old Mincho",serif;color:var(--ai);display:block}
+.stats div{font-size:13px;color:var(--sub)}
+label.sw{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+label.sw input{width:20px;height:20px;accent-color:var(--ai)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.row input[type=text]{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);flex:1 1 140px}
+.note{font-size:14px;color:var(--sub);margin:8px 0 0}
+@media(max-width:600px){
+  .wrap{padding:0 14px}
+  h1{font-size:32px}
+  #paper{min-height:190px;padding-inline:14px;font-size:19px}
+  #hint{left:14px}
+  #cands ol{grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:2px 8px}
+  #cands li{padding:4px 6px}
+  .bar{order:1}#cands{order:2}#ime,#msg{order:3}
+  .bar button{flex:1 1 auto;padding:0 10px}
+}
+footer{border-top:1px solid var(--line);color:var(--sub);font-size:14px}
+footer .wrap{padding-block:16px 28px}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>言波<small>kotonami</small></h1>
+  <p>あなたが確定した変換から書き方を覚え、いま書いている段落の話題に合う漢字を、候補の上に出す日本語入力の試作です。打った文章も学習も、このブラウザの外には出ません。</p>
+</div></header>
+
+<main class="wrap">
+  <div class="desk">
+    <div id="paper" tabindex="0" role="textbox" aria-multiline="true" aria-label="文章（ローマ字で読みを打つ）">
+      <div id="doc"></div>
+      <div id="hint">ここを押してから、ローマ字で読みを打ってください（kasawosasite → Space）</div>
+      <input id="key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="読みの入力">
+      <div id="load"><div id="loadtext">エンジンと辞書を読み込んでいます…</div><div class="meter"><i id="bar"></i></div><div id="loadsub" class="note">はじめは約 26MB を読み込みます</div></div>
+    </div>
+    <div id="cands" aria-live="polite"><p>読みを打つと、ここに予測が出ます。Space で変換すると、区切りごとの候補と、その候補が上がった理由が出ます。</p></div>
+    <div class="bar">
+      <button id="bConv" class="main">変換・次候補</button>
+      <button id="bPrev">◀ 区切り</button>
+      <button id="bNext">区切り ▶</button>
+      <button id="bOk">確定</button>
+      <button id="bBack">取り消し</button>
+      <button id="bPara">改行</button>
+    </div>
+    <p id="ime" hidden></p>
+    <p id="msg" role="status"></p>
+  </div>
+
+  <aside>
+    <section>
+      <h2>打ち方</h2>
+      <dl class="keys">
+        <dt>ローマ字</dt><dd>読みを打つ（nn・n' で「ん」、xa・la で小さい字）</dd>
+        <dt>Space</dt><dd>変換する。もう一度押すと次の候補</dd>
+        <dt>1〜9</dt><dd>候補を選んで、次の区切りへ</dd>
+        <dt>← →</dt><dd>区切りを移る（↑ ↓ でも候補を選べる）</dd>
+        <dt>Tab</dt><dd>打っている途中なら、予測から選ぶ</dd>
+        <dt>Enter</dt><dd>確定する。何も打っていなければ改行</dd>
+        <dt>Esc</dt><dd>変換をやめて読みに戻る</dd>
+        <dt>Backspace</dt><dd>何も打っていなければ、直前の確定を取り消して読みに戻す（学習も戻す）</dd>
+      </dl>
+      <p class="note">候補の横の理由：<b>頻度</b>・<b>漢字書き／かな書き</b>・<b>「…」のあと</b> はあなたの学習から、<b>話題</b> は一緒に書いてきた語から、<b>文書に既出</b> はこの段落でもう使った語から上がったしるしです。改行すると段落が変わり、その段落の語を話題として覚えます。</p>
+    </section>
+    <section>
+      <h2>学習</h2>
+      <div class="stats" id="stats"></div>
+      <label class="sw"><input type="checkbox" id="optLearn" checked> 確定した変換から学ぶ</label>
+      <label class="sw"><input type="checkbox" id="optBase" checked> 基礎の記録（多くの人の書き方）を使う</label>
+      <div class="row"><input type="text" id="forgetWord" placeholder="忘れさせる語（例 観賞）" aria-label="忘れさせる語"><button id="bForget">忘れる</button></div>
+      <div class="row">
+        <button id="bExport">学習を書き出す</button>
+        <label class="file">学習を読み込む<input type="file" id="importFile" accept=".json,application/json"></label>
+        <button id="bReset">学習を消す</button>
+      </div>
+      <p class="note">学習はこのブラウザの中に保存します（ブラウザの設定によっては保存されません）。書き出したファイルは、パソコン版の kotonami-try の --model でも使えます。</p>
+    </section>
+    <section>
+      <h2>文章</h2>
+      <div class="row"><button id="bCopy">文章をコピー</button><button id="bClear">文章を消す</button></div>
+    </section>
+    <section>
+      <h2>このページについて</h2>
+      <p class="note">変換は、このページが読み込んだエンジン（WebAssembly）と辞書で、ブラウザの中だけで行います。打った文章・学習をどこかへ送ることはありません。ブラウザ版は形態素解析を入れていないので、自分の文章のファイルから学ぶことはできず、確定した変換からだけ学びます。区切りの長さを変えることも、まだできません。</p>
+      <p class="note">辞書：Mozc のオープンソース版の辞書（BSD-3-Clause。IPAdic・沖縄辞書を含む。<a href="licenses/mozc-LICENSE.txt">LICENSE</a>・<a href="licenses/mozc-README.txt">README</a>）。<br>
+      基礎の記録：Wiki-40B（Wikipedia の記事、CC BY-SA 3.0）と青空文庫の著作権の切れた作品から数えた表。ブラウザ版はさらに回数の少ない行を捨てたもの。CC BY-SA 3.0（<a href="licenses/base-SOURCE.txt">出典と変更</a>・<a href="licenses/base-LICENSE-wiki40b.txt">ライセンス</a>・<a href="licenses/base-AOZORA-WORKS.txt">使った作品と入力者・校正者</a>）。<br>
+      エンジンの部品：<a href="licenses/engine-THIRD-PARTY.txt">ライセンスの一覧</a>。ソース：<a href="https://github.com/anyt1n9/kotonami">github.com/anyt1n9/kotonami</a></p>
+    </section>
+  </aside>
+</main>
+<footer><div class="wrap">kotonami（言波）は試作です。大事な文章は、こまめにコピーして別の場所に保存してください。</div></footer>
+<script src="app.js"></script>
+</body>
+</html>

@@ -58,6 +58,11 @@ pub struct SystemDictionary {
     pub max_key_len: usize,
 }
 
+/// connection_single_column.txt（1 行目が ID の数、そのあと conn(右 ID, 左 ID) が 1 行に 1 つ）を数の並びにする。
+pub fn parse_conn(text: &str) -> Result<Vec<i16>> {
+    text.split_ascii_whitespace().map(|v| Ok(v.parse::<i16>()?)).collect()
+}
+
 impl SystemDictionary {
     /// 中身のない辞書（試験用）。
     #[cfg(test)]
@@ -84,18 +89,24 @@ impl SystemDictionary {
                 format!("{} を読めません（scripts/fetch_data.sh で辞書を取ってきてください）", p.display())
             })
         };
-
-        // 品詞の名前
         let id_def = read("id.def")?;
+        let mut raw = Vec::with_capacity(10);
+        for i in 0..10 {
+            raw.push(read(&format!("dictionary{i:02}.txt"))?);
+        }
+        let conn = parse_conn(&read("connection_single_column.txt")?)?;
+        Self::from_parts(&id_def, &raw, conn)
+    }
+
+    /// 中身から作る。id_def は id.def、dicts は辞書のファイル（この順に読む）、conn は つながりのコスト
+    /// （1 つ目が ID の数、そのあと conn(右 ID, 左 ID) の並び。parse_conn の結果）。ブラウザ版はファイルを使わずにこれで作る。
+    pub fn from_parts(id_def: &str, dicts: &[String], mut conn: Vec<i16>) -> Result<SystemDictionary> {
+        // 品詞の名前
         let pos_names: Vec<String> =
             id_def.lines().map(|l| l.split_once(' ').map_or("", |x| x.1).to_string()).collect();
         let n_ids = pos_names.len();
 
         // 語。ファイルの順に読み、読みごとにコストの小さい順（同じなら読んだ順）に並べる
-        let mut raw = Vec::with_capacity(10);
-        for i in 0..10 {
-            raw.push(read(&format!("dictionary{i:02}.txt"))?);
-        }
         struct Line<'a> {
             r: &'a str,
             s: &'a str,
@@ -104,7 +115,7 @@ impl SystemDictionary {
             cost: i16,
         }
         let mut lines: Vec<Line> = Vec::with_capacity(1_300_000);
-        for text in &raw {
+        for text in dicts {
             for line in text.split_terminator('\n') {
                 let mut f = line.split('\t');
                 let (Some(r), Some(lid), Some(rid), Some(cost), Some(s)) =
@@ -136,19 +147,13 @@ impl SystemDictionary {
             pool.push_str(l.s);
         }
         drop(lines);
-        drop(raw);
 
-        // つながりのコスト：1 行目が ID の数、そのあと conn(右 ID, 左 ID) が 1 行に 1 つ
-        let text = read("connection_single_column.txt")?;
-        let mut it = text.split_ascii_whitespace();
-        let n: usize = it.next().context("つながりのコストが空です")?.parse()?;
+        // つながりのコスト：先頭が ID の数、そのあと conn(右 ID, 左 ID)
+        let n = *conn.first().context("つながりのコストが空です")? as usize;
         if n != n_ids {
             bail!("つながりのコストの大きさ（{n}）が品詞の数（{n_ids}）と合いません");
         }
-        let mut conn = Vec::with_capacity(n * n);
-        for v in it {
-            conn.push(v.parse::<i16>()?);
-        }
+        conn.remove(0);
         if conn.len() != n * n {
             bail!("つながりのコストの数が合いません（{} / {}）", conn.len(), n * n);
         }

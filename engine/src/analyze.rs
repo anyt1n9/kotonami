@@ -4,16 +4,24 @@
 //! 形態素解析は Sudachi（sudachi.rs 0.7.0。SudachiPy 0.7.0 の中身と同じ。Apache-2.0）と
 //! SudachiDict core（Apache-2.0）。設定は SudachiPy の既定と同じもの（sudachi.rs に組み込みの sudachi.json）。
 
+#[cfg(feature = "sudachi")]
 use std::path::Path;
+#[cfg(feature = "sudachi")]
 use std::sync::Arc;
 
+#[cfg(feature = "sudachi")]
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sudachi")]
 use sudachi::analysis::stateful_tokenizer::StatefulTokenizer;
+#[cfg(feature = "sudachi")]
 use sudachi::config::Config;
+#[cfg(feature = "sudachi")]
 use sudachi::dic::dictionary::JapaneseDictionary;
+#[cfg(feature = "sudachi")]
 use sudachi::prelude::{Mode, MorphemeList};
 
+#[cfg(feature = "sudachi")]
 use crate::text::{typing_reading, word_key};
 
 /// 品詞の粗い分類。SudachiDict（UniDic の品詞）と Mozc の辞書（IPAdic の品詞）で同じ名前にそろえる。
@@ -116,7 +124,7 @@ pub fn ipadic_class(pos_name: &str) -> Cls {
 }
 
 /// 話題の手がかりにする品詞（内容語）。
-const CONTENT_POS: [&str; 5] = ["名詞", "動詞", "形容詞", "形状詞", "副詞"];
+pub const CONTENT_POS: [&str; 5] = ["名詞", "動詞", "形容詞", "形状詞", "副詞"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
@@ -141,14 +149,17 @@ pub enum Unit {
     C,
 }
 
+#[cfg(feature = "sudachi")]
 type Dic = Arc<JapaneseDictionary>;
 
+#[cfg(feature = "sudachi")]
 pub struct Analyzer {
     a: StatefulTokenizer<Dic>,
     c: StatefulTokenizer<Dic>,
     out: MorphemeList<Dic>,
 }
 
+#[cfg(feature = "sudachi")]
 impl Analyzer {
     /// SudachiDict の system.dic を開く（約 200MB。中身は必要な所だけ読む）。
     pub fn open(system_dic: &Path) -> Result<Analyzer> {

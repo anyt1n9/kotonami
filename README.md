@@ -21,6 +21,9 @@
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
 | `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
 | `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
+| `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
+| `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
+| `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録の zip・ライセンスの表示） |
 
 ## 動かし方（Rust 版）
 
@@ -88,6 +91,27 @@ println!("{}", segs.iter().map(|s| s.surface.as_str()).collect::<String>());   /
 user.save("学習.json".as_ref())?;                                              // PC の中に保存（本番では暗号化する）
 ```
 
+## ブラウザ版（インストールなしで試す）
+
+エンジンを WebAssembly にして、ブラウザの中だけで変換する。打った文章も学習もブラウザの外には出ない。
+
+```bash
+scripts/fetch_data.sh && scripts/build_base.sh   # 辞書と基礎の記録（上と同じ。基礎の記録はなくても動く）
+scripts/build_web.sh                             # web/dist/ に組み立てる（wasm32-unknown-unknown を rustup で足す）
+python3 -m http.server -d web/dist               # http://localhost:8000/ を開く（静的なファイルを置ける所なら、どこでも動く）
+```
+
+- 紙の上を押して、ローマ字で読みを打つ。Space で変換・次の候補、1〜9 で候補を選ぶ、← → で区切りを移る、Enter で確定、
+  何も打っていないときの Enter で改行（段落が変わる）、Backspace で直前の確定を取り消す（学習も戻す）。
+  パソコンでは、パソコンの日本語入力がオンのままでもローマ字がそのまま届く。スマホは画面のボタンでも操作できる。
+- 候補の横に、上がった理由（頻度・漢字書き・かな書き・「…」のあと・話題・文書に既出）が出る。
+- 学ぶのは確定した変換からだけ（ブラウザ版は形態素解析を入れていないので、自分の文章のファイルからは学べない）。
+  学習はブラウザの中（IndexedDB）に保存し、書き出し・読み込みもできる。形は `kotonami-try --model` と同じ。
+- 区切りの長さはまだ変えられない。
+- 読み込むのは約 26MB（エンジン 0.5MB・辞書と基礎の記録の zip）。読み込みと組み立てに約 2 秒、メモリは約 240MB。
+  1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った）。
+- 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる）。精度はほぼ同じ（DESIGN.md）。
+
 ## 動かし方（Python の試作）
 
 ```bash
@@ -140,6 +164,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 青空文庫の、著作権の切れた新字新仮名の作品（基礎の記録の、助詞の前の語との組を作る元。GitHub の写しのテキスト版 `aozorahack/aozorabunko_text` を版を決めて取ってきて、作ったら消す） | 著作権の切れた作品は自由に使える（[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)）。作品と、かかわった人がみな著作権フラグ「なし」のものだけを使う。使った作品の作品名・著者・底本・入力者・校正者を `data/base/AOZORA-WORKS.tsv` に残す |
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
+| ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録を含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 
 このリポジトリ自体のライセンスはまだ決めていない（決めるまでは、ほかの人が使う・配ることは許していない状態）。

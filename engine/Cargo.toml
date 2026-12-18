@@ -11,24 +11,34 @@ indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # 形態素解析。SudachiPy 0.7.0 の中身と同じもの（Apache-2.0）。crates.io にはないので、公式の git の版を使う
-sudachi = { git = "https://github.com/WorksApplications/sudachi.rs", tag = "v0.7.0" }
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs", tag = "v0.7.0", optional = true }
+
+[features]
+# 形態素解析（自分の文章から学ぶ・文脈を読む）。ブラウザ版（web/）は使わない
+default = ["sudachi"]
+sudachi = ["dep:sudachi"]
 
 [[bin]]
 name = "kotonami-demo"
 path = "src/bin/demo.rs"
+required-features = ["sudachi"]
 
 [[bin]]
 name = "kotonami-eval"
 path = "src/bin/evaluate.rs"
+required-features = ["sudachi"]
 
 [[bin]]
 name = "kotonami-tune"
 path = "src/bin/tune.rs"
+required-features = ["sudachi"]
 
 [[bin]]
 name = "kotonami-base"
 path = "src/bin/base.rs"
+required-features = ["sudachi"]
 
 [[bin]]
 name = "kotonami-try"
 path = "src/bin/try.rs"
+required-features = ["sudachi"]

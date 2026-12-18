@@ -24,10 +24,14 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
-use crate::analyze::{Analyzer, Cls, Unit};
+use crate::analyze::Cls;
+#[cfg(feature = "sudachi")]
+use crate::analyze::{Analyzer, Unit};
 use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, last_chars, sentences, stem, to_kata, word_key};
+use crate::text::{has_kanji, stem, to_kata, word_key};
+#[cfg(feature = "sudachi")]
+use crate::text::{last_chars, sentences};
 use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, NUM};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
@@ -144,6 +148,19 @@ pub struct Context {
 }
 
 impl Context {
+    /// 話題の手がかり（語の芯, その語までの字数）と文脈の字数から作る。重みは from_text と同じ（近いほど重い）。
+    /// 形態素解析を使わないブラウザ版が、確定した変換の結果から作る。
+    pub fn from_keys(keys: &[(String, i64)], n: i64) -> Context {
+        let mut weights: IndexMap<String, f64> = IndexMap::new();
+        for (k, pos) in keys {
+            let w = 1.0 / (1.0 + (n - pos).max(0) as f64 / 100.0);
+            let e = weights.entry(k.clone()).or_insert(0.0);
+            *e = e.max(w);
+        }
+        Context { weights }
+    }
+
+    #[cfg(feature = "sudachi")]
     pub fn from_text(text: &str, analyzer: &mut Analyzer, max_chars: usize) -> Context {
         let text = last_chars(text, max_chars);
         let n = text.chars().count() as i64;
@@ -175,6 +192,8 @@ pub struct Candidate {
     pub surface: String,
     pub score: f64,
     pub rid: u16,
+    /// 品詞の粗い分類（辞書の左 ID から。学習の回数はこの分類ごと）
+    pub cls: Cls,
     /// 何で上がったか（「頻度」「直前の語」「話題」「繰り返し」）
     pub why: String,
 }
@@ -540,7 +559,7 @@ impl<'a> Scorer<'a> {
             .into_iter()
             .map(|i| {
                 let (s, v) = scored.get_index(i).unwrap();
-                Candidate { surface: s.clone(), score: fin[i], rid: v.1, why: why[i].join("・") }
+                Candidate { surface: s.clone(), score: fin[i], rid: v.1, cls: v.2, why: why[i].join("・") }
             })
             .collect()
     }
@@ -717,6 +736,11 @@ impl<'a> Converter<'a> {
     /// 同じ読みの中の順番は変換と同じ並べ直し（頻度・直前の語・話題・繰り返し）。
     /// 読みをまたいで比べるときは、辞書のコストに、よく打つ語・文脈に合う語の分をそのまま足す。
     pub fn predict(&self, prefix: &str, ctx: Option<&Context>, n: usize, prev: &str) -> Vec<Candidate> {
+        self.predict_full(prefix, ctx, n, prev).into_iter().map(|(c, _)| Candidate { rid: 0, ..c }).collect()
+    }
+
+    /// predict と同じ並びで、候補と、その語の読みを返す（rid も入れる。選んだ語から学ぶのに使う）。
+    pub fn predict_full(&self, prefix: &str, ctx: Option<&Context>, n: usize, prev: &str) -> Vec<(Candidate, String)> {
         let mut sc = Scorer::new(self, ctx);
         let plen = prefix.chars().count();
         let mut readings: BTreeSet<String> = BTreeSet::new();
@@ -729,7 +753,9 @@ impl<'a> Converter<'a> {
             readings.extend(user.words.keys().filter(|r| r.starts_with(prefix)).cloned());
         }
         let t = self.params.temp;
-        let mut scores: IndexMap<String, (f64, String)> = IndexMap::new();
+        // 表記 → (値, 理由, 右 ID, 分類, 読み)
+        type Score = (f64, String, u16, Cls, String);
+        let mut scores: IndexMap<String, Score> = IndexMap::new();
         for r in &readings {
             let mut scored: Scored = IndexMap::new();
             for e in sc.all_entries(r).iter().take(30) {
@@ -762,17 +788,21 @@ impl<'a> Converter<'a> {
                         + self.params.w_cache * ctx.weights.get(k).copied().unwrap_or(0.0);
                 }
                 match scores.get_mut(&c.surface) {
-                    Some(old) if v < old.0 => *old = (v, c.why),
+                    Some(old) if v < old.0 => *old = (v, c.why, c.rid, c.cls, r.clone()),
                     Some(_) => {}
                     None => {
-                        scores.insert(c.surface, (v, c.why));
+                        scores.insert(c.surface, (v, c.why, c.rid, c.cls, r.clone()));
                     }
                 }
             }
         }
-        let mut ranked: Vec<(String, (f64, String))> = scores.into_iter().collect();
+        let mut ranked: Vec<(String, Score)> = scores.into_iter().collect();
         ranked.sort_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap());
-        ranked.into_iter().take(n).map(|(s, (v, why))| Candidate { surface: s, score: v, rid: 0, why }).collect()
+        ranked
+            .into_iter()
+            .take(n)
+            .map(|(s, (v, why, rid, cls, r))| (Candidate { surface: s, score: v, rid, cls, why }, r))
+            .collect()
     }
 }
 

@@ -23,9 +23,13 @@ use anyhow::{Context as _, Result};
 use indexmap::{Equivalent, IndexMap};
 use serde::{Deserialize, Serialize};
 
-use crate::analyze::{Analyzer, Cls, Token, Unit};
+#[cfg(feature = "sudachi")]
+use crate::analyze::{Analyzer, Unit};
+use crate::analyze::{Cls, Token};
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, is_digit, is_hiragana, sentences, splitlines, stem, word_key};
+use crate::text::{has_kanji, is_digit, is_hiragana, stem, typing_reading, word_key};
+#[cfg(feature = "sudachi")]
+use crate::text::{sentences, splitlines};
 
 /// 文の頭・記号のあと（直前の語の印）。
 pub const BOS: &str = "<BOS>";
@@ -168,6 +172,49 @@ fn dedup_ordered(keys: impl IntoIterator<Item = String>) -> Vec<String> {
     seen.into_iter().collect()
 }
 
+/// 確定した変換の 1 区切り（ブラウザ版が、形態素解析の代わりに学ぶもの）。
+#[derive(Clone, Copy, Debug)]
+pub struct Confirmed<'a> {
+    /// 読み（ひらがな）
+    pub reading: &'a str,
+    /// 選んだ表記
+    pub surface: &'a str,
+    /// 選んだ候補の品詞の分類（engine::Candidate::cls）
+    pub cls: Cls,
+    /// ひらがなを選んだときの、漢字で書いた形（候補のうち一番上の漢字）。かなで書いた記録に使う
+    pub kanji: Option<&'a str>,
+}
+
+/// 確定した区切りを、形態素解析の結果と同じ形の語にする。
+pub fn tokens_of(segs: &[Confirmed]) -> Vec<Token> {
+    segs.iter()
+        .map(|c| {
+            let reading = typing_reading(c.surface, c.reading);
+            let pos = match c.cls {
+                Cls::N => "名詞",
+                Cls::V => "動詞",
+                Cls::ADJ => "形容詞",
+                Cls::ADV => "副詞",
+                other => other.as_str(),
+            };
+            let lemma = match c.kanji {
+                Some(k) if is_hiragana(c.surface) && has_kanji(k) => k,
+                _ => c.surface,
+            };
+            Token {
+                surface: c.surface.to_string(),
+                content: c.cls.is_content() && reading.is_some(),
+                reading,
+                pos: pos.to_string(),
+                key: word_key(c.surface).map(str::to_string),
+                cls: c.cls,
+                lemma: lemma.to_string(),
+                base: c.reading.to_string(),
+            }
+        })
+        .collect()
+}
+
 impl UserModel {
     pub const MAX_KEYS_PER_UNIT: usize = 60;
 
@@ -260,6 +307,7 @@ impl UserModel {
     }
 
     /// 自分の文章を読ませて覚える。段落（行）ごとに話題をまとめる。
+    #[cfg(feature = "sudachi")]
     pub fn learn_text(&mut self, text: &str, analyzer: &mut Analyzer, sysdict: &SystemDictionary) {
         for line in splitlines(text) {
             let mut keys = Vec::new();
@@ -416,7 +464,14 @@ impl UserModel {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// 確定した変換の結果から覚える。形態素解析を使わない（ブラウザ版）。区切りは変換の区切りのまま。
+    /// 話題の手がかり（語の芯）を返す（learn_keys に段落ごとに渡す）。
+    pub fn learn_segments(&mut self, segs: &[Confirmed], sysdict: &SystemDictionary) -> Vec<String> {
+        self.learn_tokens(&tokens_of(segs), &[], sysdict)
+    }
+
+    /// 保存の形（JSON。Python 版と同じ）にする。
+    pub fn to_json(&self) -> Result<Vec<u8>> {
         let enc = |c: &Counts| -> IndexMap<String, u32> {
             c.iter().map(|(k, &n)| (format!("{}\t{}", k.0, k.1.as_str()), n)).collect()
         };
@@ -430,12 +485,21 @@ impl UserModel {
             notation: self.notation.iter().map(|(k, v)| (k.0.clone(), k.1.clone(), v.0, v.1)).collect(),
             kana: self.kana.iter().map(|(r, v)| (r.clone(), v.0, v.1)).collect(),
         };
-        fs::write(path, serde_json::to_vec(&data)?).with_context(|| format!("{} に保存できません", path.display()))
+        Ok(serde_json::to_vec(&data)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        fs::write(path, self.to_json()?).with_context(|| format!("{} に保存できません", path.display()))
     }
 
     pub fn load(path: &Path) -> Result<UserModel> {
         let bytes = fs::read(path).with_context(|| format!("{} を読めません", path.display()))?;
-        let d: Saved = serde_json::from_slice(&bytes).with_context(|| format!("{} の形が違います", path.display()))?;
+        Self::from_json(&bytes).with_context(|| format!("{} の形が違います", path.display()))
+    }
+
+    /// 保存の形（JSON）から読む。
+    pub fn from_json(bytes: &[u8]) -> Result<UserModel> {
+        let d: Saved = serde_json::from_slice(bytes)?;
         let dec = |c: IndexMap<String, u32>| -> Result<Counts> {
             c.into_iter()
                 .map(|(k, n)| {

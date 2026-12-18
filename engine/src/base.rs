@@ -230,9 +230,14 @@ impl BaseModel {
     pub fn open(path: &Path) -> Result<BaseModel> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("{} を読めません（scripts/build_base.sh で作ってください）", path.display()))?;
+        Self::parse(&text).with_context(|| format!("{} を読めません", path.display()))
+    }
+
+    /// 基礎の記録の中身（ファイルの文字列）から読む。
+    pub fn parse(text: &str) -> Result<BaseModel> {
         let mut lines = text.split_terminator('\n');
         if !matches!(lines.next(), Some(HEADER | HEADER_V1)) {
-            bail!("{} は基礎の記録の形ではありません", path.display());
+            bail!("基礎の記録の形ではありません");
         }
         let mut m = BaseModel::default();
         // 同じ文字列は 1 度だけ pool に入れる

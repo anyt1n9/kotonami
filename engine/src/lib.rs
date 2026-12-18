@@ -9,11 +9,15 @@
 //! - [`romaji`]：ローマ字をひらがなに直す
 //!
 //! Python の試作（ime/）を、同じ計算のまま移したもの。設計は DESIGN.md。
+//!
+//! feature `sudachi`（既定で入る）を外すと、形態素解析なしで組み立てられる（ブラウザ版の web/ が使う）。
+//! そのときは [`analyze::Analyzer`]・[`eval`]・文章から学ぶ・文章から文脈を作る関数が抜ける。
 
 pub mod analyze;
 pub mod base;
 pub mod dictionary;
 pub mod engine;
+#[cfg(feature = "sudachi")]
 pub mod eval;
 mod pytables;
 pub mod romaji;

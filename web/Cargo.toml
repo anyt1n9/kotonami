@@ -1,0 +1,14 @@
+[package]
+name = "kotonami-web"
+version = "0.1.0"
+edition = "2021"
+description = "kotonami のブラウザ版（エンジンを WebAssembly にしたもの。scripts/build_web.sh で作る）"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+kotonami-engine = { path = "../engine", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
