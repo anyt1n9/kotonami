@@ -56,7 +56,7 @@ fn main() -> Result<()> {
     for p in &train {
         user.learn_text(&fs::read_to_string(p)?, &mut analyzer, &sysdict);
     }
-    let dev = lines(&fs::read_to_string(&dev)?, &mut analyzer);
+    let dev = lines(&fs::read_to_string(&dev)?, &mut analyzer, false);
     let mut best = serde_json::Map::new();
     for (k, vals) in GRID {
         let mut res = Vec::new();

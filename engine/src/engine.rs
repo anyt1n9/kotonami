@@ -12,6 +12,7 @@
 //!   - 個人の頻度（uni） : 読みごとに、あなたが選んできた表記（ベイズの更新。記録が少ないうちは辞書寄り）
 //!   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
 //!   - 話題（topic）     : 文脈の語が、あなたの過去の文章でその候補と同じ段落に「偶然より出やすいか」
+//!   - 文脈（基礎の話題）: 同じことを一般の文章で（熱帯魚の話なら 観賞、映画の話なら 鑑賞）。はじめて書く話題でも効く
 //!   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 //!
 //! Python の試作（ime/engine.py）と同じ計算を同じ順で行うので、結果も同じになる
@@ -29,7 +30,7 @@ use crate::analyze::Cls;
 use crate::analyze::{Analyzer, Unit};
 use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, stem, to_kata, word_key};
+use crate::text::{has_kanji, skeleton, stem, to_kata, word_key};
 #[cfg(feature = "sudachi")]
 use crate::text::{last_chars, sentences};
 use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, NUM};
@@ -104,6 +105,10 @@ pub struct Params {
     pub base_tri: f64,
     /// 基礎：その前の内容語と助詞のあとの頻度で数える回数の上限
     pub base_cap_tri: f64,
+    /// 基礎の話題（一般の文章で、文脈の語が候補と同じ段落に偶然より出やすいか）の強さ。0 なら使わない
+    pub w_base_topic: f64,
+    /// 基礎の話題：1 語の対数比の上限（まれな語どうしの組が強く効きすぎないように）
+    pub base_topic_cap: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -134,6 +139,8 @@ impl Default for Params {
             base_word_w: 500.0,
             base_tri: 50.0,
             base_cap_tri: 40.0,
+            w_base_topic: 1.0,
+            base_topic_cap: 5.0,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -228,7 +235,10 @@ struct Scorer<'a> {
     /// 話題に使う記録（文脈があるときの、変換器の記録）
     model: Option<&'a UserModel>,
     ctx: Option<&'a Context>,
+    /// 同じ読みの中のほかの区切りの語の芯（1 回目に選んだ表記から。話題だけに使い、文書内の繰り返しには使わない）
+    local: Vec<String>,
     topic_cache: HashMap<String, f64>,
+    base_topic_cache: HashMap<String, f64>,
     ents_cache: HashMap<String, Rc<Vec<Ent<'a>>>>,
 }
 
@@ -236,15 +246,20 @@ impl<'a> Scorer<'a> {
     fn new(conv: &'a Converter, ctx: Option<&'a Context>) -> Scorer<'a> {
         let p = &conv.params;
         let user = if p.use_user { conv.user } else { None };
-        let ctx = if p.use_context && conv.user.is_some() { ctx } else { None };
+        let base = if p.use_base { conv.base } else { None };
+        // 文脈は、あなたの記録か基礎の話題があるときに使う
+        let base_topic = p.w_base_topic != 0.0 && base.is_some_and(|b| b.topic_units() > 0);
+        let ctx = if p.use_context && (conv.user.is_some() || base_topic) { ctx } else { None };
         Scorer {
             sys: conv.sys,
             p,
             user,
-            base: if p.use_base { conv.base } else { None },
+            base,
             model: conv.user,
             ctx,
+            local: Vec::new(),
             topic_cache: HashMap::new(),
+            base_topic_cache: HashMap::new(),
             ents_cache: HashMap::new(),
         }
     }
@@ -341,6 +356,32 @@ impl<'a> Scorer<'a> {
         ents
     }
 
+    /// 同じ読みの中のほかの区切りの語の芯を変える（話題の計算を覚え直す）。
+    fn set_local(&mut self, keys: Vec<String>) {
+        if keys != self.local {
+            self.local = keys;
+            self.topic_cache.clear();
+            self.base_topic_cache.clear();
+        }
+    }
+
+    /// 話題の手がかり：(語の芯, 近さの重み)。カーソルの前の文章の語と、同じ読みの中のほかの区切りの語（重み 1。前の文章にもあれば重いほう）。
+    fn context_words(&self) -> Vec<(&str, f64)> {
+        let ctx = self.ctx.expect("文脈があるときだけ呼ぶ");
+        let mut out: Vec<(&str, f64)> = ctx.weights.iter().map(|(k, &w)| (k.as_str(), w)).collect();
+        for k in &self.local {
+            match ctx.weights.get_index_of(k.as_str()) {
+                Some(i) => out[i].1 = 1.0,
+                None => {
+                    if !out[ctx.weights.len()..].iter().any(|x| x.0 == k) {
+                        out.push((k.as_str(), 1.0));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// 文脈が key（候補の語の芯）をどれだけ支持するか：近さ × log( P(文脈の語 | key) / P(文脈の語) ) の、正の上位 3 つの平均。
     ///
     /// P(w | key) = (同じ段落に出た回数 + mu × P(w)) / (key が出た段落の数 + mu)。
@@ -349,15 +390,17 @@ impl<'a> Scorer<'a> {
         if let Some(&v) = self.topic_cache.get(key) {
             return v;
         }
-        let u = self.model.expect("文脈は記録があるときだけ使う");
-        let ctx = self.ctx.expect("文脈があるときだけ呼ぶ");
+        let words = self.context_words();
+        let Some(u) = self.model else {
+            return 0.0; // 基礎の話題だけで文脈を使うとき
+        };
         let n = u.n_units.max(1) as f64;
         let ks = u.key_count.get(key).copied().unwrap_or(0);
         let mut vals: Vec<f64> = Vec::new();
         if ks != 0 {
-            for (ck, &w) in &ctx.weights {
-                let kw = u.key_count.get(ck.as_str()).copied().unwrap_or(0);
-                let c = u.cooc.get(ck.as_str()).and_then(|m| m.get(key)).copied().unwrap_or(0);
+            for &(ck, w) in &words {
+                let kw = u.key_count.get(ck).copied().unwrap_or(0);
+                let c = u.cooc.get(ck).and_then(|m| m.get(key)).copied().unwrap_or(0);
                 if ck == key || kw == 0 || c == 0 {
                     continue;
                 }
@@ -373,6 +416,41 @@ impl<'a> Scorer<'a> {
         // 強い上位 3 語の平均（多い文脈ほど得をしないように）
         let v = py_sum(vals.iter().take(3).copied()) / 3.0;
         self.topic_cache.insert(key.to_string(), v);
+        v
+    }
+
+    /// 基礎の話題：topic と同じ計算を、一般の文章で数えた段落の組で行う（1 語の対数比は base_topic_cap まで）。
+    /// 基礎に残してあるのは、同じ読みにほかの語がある候補と、偶然より多く一緒に出る文脈の語の組だけ。
+    fn base_topic(&mut self, key: &str) -> f64 {
+        if let Some(&v) = self.base_topic_cache.get(key) {
+            return v;
+        }
+        let words = self.context_words();
+        let mut vals: Vec<f64> = Vec::new();
+        if let Some(b) = self.base.filter(|_| self.p.w_base_topic != 0.0) {
+            let n = b.topic_units() as f64;
+            let ks = b.key_units(key);
+            if n > 0.0 && ks != 0 {
+                for &(ck, w) in &words {
+                    if ck == key {
+                        continue;
+                    }
+                    let c = b.cooc(key, ck);
+                    let kw = if c == 0 { 0 } else { b.key_units(ck) };
+                    if kw == 0 {
+                        continue;
+                    }
+                    let pw = kw as f64 / n;
+                    let lr = ((c as f64 + self.p.mu * pw) / (ks as f64 + self.p.mu) / pw).ln();
+                    if lr > 0.0 {
+                        vals.push(w * lr.min(self.p.base_topic_cap));
+                    }
+                }
+            }
+        }
+        vals.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let v = py_sum(vals.iter().take(3).copied()) / 3.0;
+        self.base_topic_cache.insert(key.to_string(), v);
         v
     }
 
@@ -528,15 +606,36 @@ impl<'a> Scorer<'a> {
         let mut fin: Vec<f64> = p.iter().map(|&x| -t * x.max(1e-300).ln()).collect();
         if keyed.len() >= 2 {
             let ctx = self.ctx.unwrap();
-            let tv: Vec<f64> = keyed.iter().map(|(_, k)| self.topic(k)).collect();
+            let (wt, wb) = (self.p.w_topic, self.p.w_base_topic);
+            // 話題は、あなたの記録の分と基礎の分を重みをつけて足したもの
+            let tv: Vec<f64> = keyed.iter().map(|(_, k)| wt * self.topic(k)).collect();
+            let raw: Vec<f64> = keyed.iter().map(|(_, k)| wb * self.base_topic(k)).collect();
+            // 送りがなだけが違う候補（受け付け・受付）は同じ語の書き方の違いなので、どちらで書くかは基礎の話題では決めない。
+            // 骨組みが同じ候補どうしは、基礎の話題を確率の重みで平均したものにする
+            let sk: Vec<String> = keyed.iter().map(|(_, k)| skeleton(k)).collect();
+            let bv: Vec<f64> = (0..keyed.len())
+                .map(|j| {
+                    let g: Vec<usize> = (0..keyed.len()).filter(|&i| sk[i] == sk[j]).collect();
+                    let pw = py_sum(g.iter().map(|&i| p[keyed[i].0]));
+                    if g.len() == 1 || pw <= 0.0 {
+                        raw[j]
+                    } else {
+                        py_sum(g.iter().map(|&i| p[keyed[i].0] * raw[i])) / pw
+                    }
+                })
+                .collect();
             let cv: Vec<f64> = keyed.iter().map(|(_, k)| ctx.weights.get(k.as_str()).copied().unwrap_or(0.0)).collect();
             let tmax = tv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let bmax = bv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let cmax = cv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             for (j, (i, _)) in keyed.iter().enumerate() {
                 // 文脈に合う候補・いま書いている文書にもう出た語を上げる（区切り方は変えない）
-                fin[*i] -= t * self.p.w_topic * tv[j] + self.p.w_cache * cv[j];
+                fin[*i] -= t * (tv[j] + bv[j]) + self.p.w_cache * cv[j];
                 if tv[j] > 0.0 && tv[j] == tmax {
                     why[*i].push("話題".to_string());
+                }
+                if bv[j] > 0.0 && bv[j] == bmax {
+                    why[*i].push("文脈".to_string());
                 }
                 if cv[j] > 0.0 && cv[j] == cmax {
                     why[*i].push("文書に既出".to_string());
@@ -548,8 +647,9 @@ impl<'a> Scorer<'a> {
                 let pw = py_sum(keyed.iter().map(|(i, _)| p[*i]));
                 if pw > 0.0 {
                     let at = py_sum(keyed.iter().zip(&tv).map(|((i, _), v)| p[*i] * v)) / pw;
+                    let ab = py_sum(keyed.iter().zip(&bv).map(|((i, _), v)| p[*i] * v)) / pw;
                     let ac = py_sum(keyed.iter().zip(&cv).map(|((i, _), v)| p[*i] * v)) / pw;
-                    fin[k0] -= t * self.p.w_topic * at + self.p.w_cache * ac;
+                    fin[k0] -= t * (at + ab) + self.p.w_cache * ac;
                 }
             }
         }
@@ -602,19 +702,49 @@ impl<'a> Converter<'a> {
         let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
         let (path, nodes) = self.segment(&mut sc, reading, &chars);
         let mut segs = Vec::with_capacity(path.len());
-        // 直前の語と、その前の語（はじめは無い）
-        let (mut prev_rid, mut prev_surface, mut prev2) = (0u16, prev.to_string(), String::new());
-        for (k, &nd) in path.iter().enumerate() {
-            let next_lid = if k + 1 < path.len() { nodes[path[k + 1]].lid } else { 0 };
-            let r = slice(nodes[nd].start, nodes[nd].end);
-            let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, &prev2, next_lid);
-            prev_rid = cands[0].rid;
-            prev2 = std::mem::replace(&mut prev_surface, cands[0].surface.clone());
-            segs.push(Segment {
-                reading: r.to_string(),
-                surface: cands[0].surface.clone(),
-                candidates: cands.into_iter().take(n_candidates).collect(),
-            });
+        // 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
+        // 話題の手がかりにする（その区切り自身の語は入れない。1 回目の答えを自分で強めないように）
+        let passes = if sc.ctx.is_some() && path.len() >= 2 { 2 } else { 1 };
+        let mut keys: Vec<Option<String>> = Vec::new();
+        for pass in 0..passes {
+            segs.clear();
+            // 直前の語と、その前の語（はじめは無い）
+            let (mut prev_rid, mut prev_surface, mut prev2) = (0u16, prev.to_string(), String::new());
+            for (k, &nd) in path.iter().enumerate() {
+                if pass == 1 {
+                    let others = keys.iter().enumerate().filter(|&(j, _)| j != k).filter_map(|(_, x)| x.clone());
+                    let mut local: Vec<String> = Vec::new();
+                    for x in others {
+                        if !local.contains(&x) {
+                            local.push(x);
+                        }
+                    }
+                    sc.set_local(local);
+                }
+                let next_lid = if k + 1 < path.len() { nodes[path[k + 1]].lid } else { 0 };
+                let r = slice(nodes[nd].start, nodes[nd].end);
+                let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, &prev2, next_lid);
+                prev_rid = cands[0].rid;
+                prev2 = std::mem::replace(&mut prev_surface, cands[0].surface.clone());
+                segs.push(Segment {
+                    reading: r.to_string(),
+                    surface: cands[0].surface.clone(),
+                    candidates: cands.into_iter().take(n_candidates).collect(),
+                });
+            }
+            if pass == 0 && passes == 2 {
+                keys = segs
+                    .iter()
+                    .map(|s| {
+                        let c = &s.candidates[0];
+                        if c.cls.is_content() {
+                            word_key(&c.surface).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            }
         }
         segs
     }
@@ -784,7 +914,7 @@ impl<'a> Converter<'a> {
                     - extra as f64
                     - t * (used.get(c.surface.as_str()).copied().unwrap_or(0) as f64).ln_1p();
                 if let (Some(ctx), Some(k)) = (sc.ctx, word_key(&c.surface)) {
-                    v -= t * self.params.w_topic * sc.topic(k)
+                    v -= t * (self.params.w_topic * sc.topic(k) + self.params.w_base_topic * sc.base_topic(k))
                         + self.params.w_cache * ctx.weights.get(k).copied().unwrap_or(0.0);
                 }
                 match scores.get_mut(&c.surface) {

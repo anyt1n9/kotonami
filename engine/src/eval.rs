@@ -44,11 +44,14 @@ pub fn lev(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// 行ごとに、(その行の句の一覧, 行) を返す。
-pub fn lines(text: &str, analyzer: &mut Analyzer) -> Vec<(Vec<Item>, String)> {
+/// 行ごとに、(その行の句の一覧, 行) を返す。docs なら空の行で文書を分ける（前の文書を文脈にしない）。
+pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool) -> Vec<(Vec<Item>, String)> {
     let mut out = Vec::new();
     let mut so_far = String::new();
     for line in splitlines(text) {
+        if docs && line.trim().is_empty() {
+            so_far.clear();
+        }
         let mut items = Vec::new();
         for sent in sentences(line) {
             let mut consumed = String::new();

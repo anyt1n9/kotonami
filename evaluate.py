@@ -8,8 +8,10 @@
   B あなたの過去の文章から学習（頻度・直前の語・自分の辞書）
   C B ＋ 文脈（話題・文書内の繰り返し）
   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
+  E 辞書（＋基礎）＋文脈。あなたの記録はまだ空（はじめて使うとき。基礎の話題と文書内の繰り返しだけが効く）
 
-使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB]
+使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs]
+  --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）
 """
 from __future__ import annotations
 
@@ -39,10 +41,12 @@ def lev(a: str, b: str) -> int:
     return prev[-1]
 
 
-def iter_lines(text: str, analyzer: Analyzer):
-    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)"""
+def iter_lines(text: str, analyzer: Analyzer, docs: bool = False):
+    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)。docs なら空の行で文書を分ける。"""
     so_far = ''
     for line in text.splitlines():
+        if docs and not line.strip():
+            so_far = ''
         items = []
         for sent in sentences(line):
             consumed = ''
@@ -86,15 +90,16 @@ def load_base(path: str = '', no_base: bool = False):
     return None
 
 
-def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None):
+def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False):
     """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
-    user = copy.deepcopy(start) if start else None
+    user = copy.deepcopy(start) if start is not None else None
     conv = Converter(sysdict, user, params, base)
     n = exact = chars = errs = 0
     t0 = time.time()
-    for items, line in iter_lines(test_text, analyzer):
+    for items, line in iter_lines(test_text, analyzer, docs):
         for r, s, ctx_text, prev in items:
-            ctx = Context.from_text(ctx_text, analyzer, params.context_chars) if params.use_context and user else None
+            ctx = (Context.from_text(ctx_text, analyzer, params.context_chars)
+                   if params.use_context and user is not None else None)
             out = conv.convert_text(r, ctx, prev)
             n += 1
             exact += out == s
@@ -103,7 +108,7 @@ def run(sysdict, analyzer, base, start, test_text, params, online, label, collec
             chars += len(s)
             if collect is not None:
                 collect.setdefault((r, s), {})[label] = out
-        if online and user:
+        if online and user is not None:
             user.learn_text(line, analyzer, sysdict)
     dt = time.time() - t0
     return {'条件': label, '句の数': n, '完全一致': round(100 * exact / n, 1),
@@ -118,7 +123,8 @@ def main() -> None:
     ap.add_argument('--params', default='{}')
     ap.add_argument('--base', default='', help='基礎の記録（既定：data/base/base.tsv があればそれ）')
     ap.add_argument('--no-base', action='store_true', help='基礎の記録を使わない')
-    ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC）')
+    ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC。E もある）')
+    ap.add_argument('--docs', action='store_true', help='テストの文章を空の行で別の文書に分ける')
     args = ap.parse_args()
 
     analyzer = Analyzer()
@@ -140,14 +146,16 @@ def main() -> None:
     extra = json.loads(args.params)
     P = lambda **kw: Params(**{**extra, **kw})
     collect: dict = {}
-    # 条件：(印, 名前, あなたの記録, 変える値, 打ちながら学ぶ)
+    # 条件：(印, 名前, あなたの記録（None は使わない・False は空の記録・True は学習した記録）, 変える値, 打ちながら学ぶ)
     conds = [
-        ('A', 'A 辞書＋基礎' if base else 'A 辞書だけ', False, {'use_user': False, 'use_context': False}, False),
+        ('A', 'A 辞書＋基礎' if base else 'A 辞書だけ', None, {'use_user': False, 'use_context': False}, False),
         ('B', 'B 過去の文章から学習', True, {'use_context': False}, False),
         ('C', 'C B＋文脈', True, {}, False),
         ('D', 'D C＋打ちながら学ぶ', True, {}, True),
+        ('E', 'E A＋文脈（記録は空）', False, {}, False),
     ]
-    rows = [run(sysdict, analyzer, base, user if mine else None, test_text, P(**kv), online, label, collect)
+    start = {None: None, False: UserModel(), True: user}
+    rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs)
             for k, label, mine, kv, online in conds if k in args.conds]
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))

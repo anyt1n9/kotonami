@@ -172,7 +172,10 @@ impl State {
                 let t = text(bytes)?;
                 self.base = Some(BaseModel::parse(&t)?);
                 let s = self.base.as_ref().unwrap().sizes();
-                return Ok(json!({"base": {"readings": s.readings, "pairs": s.pairs, "triples": s.triples}}));
+                return Ok(json!({"base": {
+                    "readings": s.readings, "pairs": s.pairs, "triples": s.triples,
+                    "topic_keys": s.topic_keys, "topic_pairs": s.topic_pairs
+                }}));
             }
             _ => bail!("知らないデータの種類です：{kind}"),
         }

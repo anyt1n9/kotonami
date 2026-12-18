@@ -128,6 +128,11 @@ pub fn word_key(surface: &str) -> Option<&str> {
     }
 }
 
+/// 語の芯から送りがな（ひらがな）を除いた骨組み。受け付 → 受付、見積も → 見積（送りがなだけが違う書き方をそろえる）。
+pub fn skeleton(key: &str) -> String {
+    key.chars().filter(|c| !matches!(c, '\u{3041}'..='\u{3096}')).collect()
+}
+
 /// 打つときの読み（ひらがな）。日本語でない（英数字・記号）なら None。
 pub fn typing_reading(surface: &str, reading_form: &str) -> Option<String> {
     if full(surface, is_hira) {

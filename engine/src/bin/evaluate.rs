@@ -5,11 +5,13 @@
 //!   B あなたの過去の文章から学習（頻度・直前の語・自分の辞書）
 //!   C B ＋ 文脈（話題・文書内の繰り返し）
 //!   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
+//!   E 辞書（＋基礎）＋文脈。あなたの記録はまだ空（はじめて使うとき。基礎の話題と文書内の繰り返しだけが効く）
 //!
 //! 使い方：kotonami-eval --train a.md b.md --test c.md [--examples 句ごとの結果.jsonl] [--params '{"alpha": 4}']
 //! 学習した記録を保存して見るときは --save-model 学習.json（Python の試作と同じ形）。
 //! 基礎の記録は data/base/base.tsv があれば使う（--base で別のファイル、--no-base で使わない）。
-//! 一部の条件だけ測るときは --conds AC など。
+//! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
+//! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 
 use std::fs;
 use std::io::Write;
@@ -33,12 +35,13 @@ struct Args {
     base: Option<PathBuf>,
     no_base: bool,
     conds: String,
+    docs: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
-    let (mut no_base, mut conds) = (false, "ABCD".to_string());
+    let (mut no_base, mut conds, mut docs) = (false, "ABCD".to_string(), false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -57,12 +60,21 @@ fn parse_args() -> Result<Args> {
             }
             "--base" => base = Some(PathBuf::from(it.next().context("--base のあとにファイルがありません")?)),
             "--no-base" => no_base = true,
-            "--conds" => conds = it.next().context("--conds のあとに条件（ABCD）がありません")?,
+            "--conds" => conds = it.next().context("--conds のあとに条件（ABCDE）がありません")?,
+            "--docs" => docs = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
     Ok(Args {
-        train, test: test.context("--test が要ります")?, examples, params, save_model, base, no_base, conds
+        train,
+        test: test.context("--test が要ります")?,
+        examples,
+        params,
+        save_model,
+        base,
+        no_base,
+        conds,
+        docs,
     })
 }
 
@@ -112,28 +124,30 @@ fn main() -> Result<()> {
         }
         Ok(serde_json::from_value(serde_json::Value::Object(m))?)
     };
-    let test = lines(&test_text, &mut analyzer);
+    let test = lines(&test_text, &mut analyzer, args.docs);
     let mut collect = Collect::new();
     let c = &mut collect;
-    // 条件：(印, 名前, あなたの記録, 変える値, 打ちながら学ぶ)
+    // 条件：(印, 名前, あなたの記録（None は使わない・Some(false) は空の記録・Some(true) は学習した記録）, 変える値, 打ちながら学ぶ)
     let conds = [
         (
             'A',
             if base.is_some() { "A 辞書＋基礎" } else { "A 辞書だけ" },
-            false,
+            None,
             serde_json::json!({"use_user": false, "use_context": false}),
             false,
         ),
-        ('B', "B 過去の文章から学習", true, serde_json::json!({"use_context": false}), false),
-        ('C', "C B＋文脈", true, serde_json::json!({}), false),
-        ('D', "D C＋打ちながら学ぶ", true, serde_json::json!({}), true),
+        ('B', "B 過去の文章から学習", Some(true), serde_json::json!({"use_context": false}), false),
+        ('C', "C B＋文脈", Some(true), serde_json::json!({}), false),
+        ('D', "D C＋打ちながら学ぶ", Some(true), serde_json::json!({}), true),
+        ('E', "E A＋文脈（記録は空）", Some(false), serde_json::json!({}), false),
     ];
+    let empty = UserModel::new();
     let mut rows = Vec::new();
     for (k, label, mine, kv, online) in conds {
         if !args.conds.contains(k) {
             continue;
         }
-        let u = if mine { Some(&user) } else { None };
+        let u = mine.map(|m| if m { &user } else { &empty });
         rows.push(run(&sysdict, &mut analyzer, base.as_ref(), u, &test, &with(kv)?, online, label, Some(c)));
     }
     for row in &rows {

@@ -9,8 +9,10 @@
 #   ライセンス : Wiki-40B は CC BY-SA 3.0（元は Wikipedia の記事。作った base.tsv も、人に渡すならこのライセンスで、
 #              出典を書いて渡す。リポジトリには入れない）。青空文庫の著作権の切れた作品は自由に使える（青空文庫収録ファイルの
 #              取り扱い規準）。data/base/LICENSE-wiki40b・SOURCE.txt・AOZORA-WORKS.tsv（使った作品と底本・入力者・校正者）を消さずに残す。
+#   話題     : Wiki-40B の段落ごとに、同じ読みにほかの語がある語（観賞・鑑賞・干渉）と、同じ段落に出た語の芯の組を数え、
+#              偶然より多く一緒に出る組（観賞 と 熱帯魚）を候補ごとに 50 語まで残す（はじめて書く話題でも文脈で選べるように）。
 #   かかるもの : 取ってくる 約 540MB と 約 900MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 8 分・メモリ 約 8GB（4 並列）。
-#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 70MB。
+#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 90MB。
 # 先に scripts/fetch_data.sh で辞書を取っておくこと。git・curl・unzip・python3 を使う。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +22,7 @@ threads="${THREADS:-4}"
 min=5
 # 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
 aozora=0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65
-version="kotonami-base 2: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) min $min"
+version="kotonami-base 3: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) min $min + topic g2"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
 aozora_git=https://github.com/aozorahack/aozorabunko_text
 aozora_csv=https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip
@@ -79,7 +81,8 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   $(date -u +%Y-%m-%d) に取ったもの、sha256 $csv_sha）による。書架情報のライセンスは CC BY 4.0（青空文庫）。
   AOZORA-WORKS.tsv は、その欄の一部を抜き出したもの。
 変更：Wiki-40B は、文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・
-辞書にない名詞を数えた。青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
+辞書にない名詞と、段落ごとに一緒に出た語の芯の組（同じ読みにほかの語がある語について、偶然より多く一緒に出るもの）を数えた。
+青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
 助詞の前の内容語ごとの表記だけを数えた。合わせて $min 回より少ないものを捨てた。
 人に渡すときは、このファイルと LICENSE-wiki40b・AOZORA-WORKS.tsv を一緒に渡し、CC BY-SA 3.0 で渡してください。
 EOF

@@ -7,19 +7,25 @@
 //! - tri   : 直前の語が助詞のとき、その前の内容語と助詞のあとの、読みごとの表記の回数
 //!   （例：「写真」「を」のあとの とる は 撮る。「を」のあとだけでは「取る」が多い）
 //! - words : システム辞書にない名詞（例：しょうでんりょく → 省電力）
+//! - 話題  : 同じ読みの語（観賞・鑑賞・干渉）ごとに、同じ段落に偶然より多く出る語の芯（観賞 なら 熱帯魚・水槽）。
+//!   あなたの記録の cooc と同じ数え方（段落ごとの語の芯の組）。はじめて書く話題でも、文脈で候補を選べるように
 //!
 //! 変換では、あなたの記録がない所だけに、少しだけ効かせる（engine.rs の Params の base_*）。
+//! 話題は、文脈があるときにいつも足す（あなたの記録の話題とは別に。w_base_topic）。
 //!
 //! ファイルは 1 行 1 件のタブ区切り（UTF-8）。Python の試作（ime/base.py）も同じものを読む。
 //!   u <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
 //!   b <TAB> 直前の語 <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
 //!   t <TAB> その前の語 <TAB> 直前の語（助詞） <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
 //!   w <TAB> 読み <TAB> 表記 <TAB> 回数
+//!   n <TAB> 段落の数
+//!   k <TAB> 語の芯 <TAB> その語が出た段落の数
+//!   c <TAB> 語の芯（候補） <TAB> 文脈の語の芯 <TAB> 両方が出た段落の数
 //! 文字はすべて 1 本の文字列（pool）にまとめ、鍵は並べて二分探索で引く（システム辞書と同じ）。
 //! 書くときは表ごとに鍵の順（文字のコードの順）に並べる。読むときに並べ替えずに済む（並んでいなければ並べ替える）。
 //! 同じ鍵の中の表記は、数えたときに初めて出た順のまま。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -30,9 +36,9 @@ use indexmap::{IndexMap, IndexSet};
 use crate::analyze::{Cls, Token};
 use crate::user_model::UserModel;
 
-/// ファイルの最初の行。2 で tri の行が加わった（1 のファイルも読める。tri なしとして）。
-const HEADER: &str = "# kotonami-base 2";
-const HEADER_V1: &str = "# kotonami-base 1";
+/// ファイルの最初の行。2 で tri の行、3 で話題の行（n・k・c）が加わった（前の版のファイルも読める。ない表は空として）。
+const HEADER: &str = "# kotonami-base 3";
+const HEADERS_OLD: [&str; 2] = ["# kotonami-base 1", "# kotonami-base 2"];
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -62,6 +68,19 @@ struct Table {
     recs: Vec<Rec>,
 }
 
+/// 話題の表。語の芯は鍵の順に並べ、候補ごとの文脈の語も鍵の順に並べる（二分探索で引く）。
+#[derive(Default)]
+struct Topic {
+    /// 段落の数
+    units: u32,
+    /// 語の芯 → その語が出た段落の数
+    df: Vec<(Span, u32)>,
+    /// 候補の語の芯 → ctx の範囲 (first, count)
+    targets: Vec<(Span, u32, u32)>,
+    /// 文脈の語の芯 → 両方が出た段落の数
+    ctx: Vec<(Span, u32)>,
+}
+
 /// 基礎の記録。
 #[derive(Default)]
 pub struct BaseModel {
@@ -70,6 +89,7 @@ pub struct BaseModel {
     bi: Table,
     tri: Table,
     words: Table,
+    topic: Topic,
 }
 
 /// 基礎の記録の大きさ。
@@ -83,6 +103,10 @@ pub struct Sizes {
     pub triples: usize,
     /// 辞書にない名詞の数
     pub words: usize,
+    /// 話題：文脈の手がかりを持つ候補の語の芯の数
+    pub topic_keys: usize,
+    /// 話題：候補と文脈の語の組の数
+    pub topic_pairs: usize,
 }
 
 /// (その前の内容語, 直前の助詞, 読み) → 表記ごとの回数。基礎の記録を作るときに数える。
@@ -167,6 +191,159 @@ impl TriCounts {
     }
 }
 
+/// 話題の基礎を作るときの、段落ごとの語の芯の並び（番号で持つ）。あとで候補ごとに、同じ段落に出た語を数える。
+#[derive(Default)]
+pub struct TopicCounts {
+    strs: IndexSet<String>,
+    ids: Vec<u32>,
+    /// 段落ごとの ids の終わり
+    ends: Vec<usize>,
+}
+
+/// 話題の組の選び方。
+#[derive(Clone, Copy, Debug)]
+pub struct TopicOpts {
+    /// 両方が出た段落がこれより少ない組は捨てる
+    pub min_pair: u32,
+    /// log( P(文脈の語 | 候補) / P(文脈の語) ) がこれより小さい組は捨てる（偶然より出やすい組だけを残す）
+    pub min_lr: f64,
+    /// 対数尤度比 G² がこれより小さい組は捨てる（たまたまそうなっただけかもしれない組を捨てる）
+    pub min_g2: f64,
+    /// 候補ごとに残す文脈の語の数（G² の大きい順。まれな候補の、回数は少ないが強い組も残る）
+    pub top: usize,
+}
+
+/// 2×2 の表（両方・候補だけ・文脈の語だけ・どちらもなし）の対数尤度比 G²。a は両方、nt・nk はそれぞれが出た段落の数、n は段落の数。
+pub fn g2(a: u32, nt: u32, nk: u32, n: u32) -> f64 {
+    let (a, nt, nk, n) = (a as f64, nt as f64, nk as f64, n as f64);
+    let term = |o: f64, e: f64| if o > 0.0 { o * (o / e).ln() } else { 0.0 };
+    let (b, c) = (nt - a, nk - a);
+    let d = n - nt - nk + a;
+    2.0 * (term(a, nt * nk / n)
+        + term(b, nt * (n - nk) / n)
+        + term(c, (n - nt) * nk / n)
+        + term(d, (n - nt) * (n - nk) / n))
+}
+
+/// 選んだ話題の組（書く順に並んだもの）。
+#[derive(Default)]
+pub struct TopicTable {
+    pub units: u32,
+    /// (語の芯, 段落の数)。語の芯の順
+    pub df: Vec<(String, u32)>,
+    /// (候補の語の芯, 文脈の語の芯, 両方が出た段落の数)。(候補, 文脈) の順
+    pub pairs: Vec<(String, String, u32)>,
+}
+
+impl TopicCounts {
+    pub fn new() -> TopicCounts {
+        TopicCounts::default()
+    }
+
+    fn id(&mut self, s: &str) -> u32 {
+        match self.strs.get_index_of(s) {
+            Some(i) => i as u32,
+            None => self.strs.insert_full(s.to_string()).0 as u32,
+        }
+    }
+
+    /// 1 段落の語の芯を足す。あなたの記録の learn_keys と同じく、重なりを除いて前から MAX_KEYS_PER_UNIT 語まで。
+    pub fn add(&mut self, keys: &[String]) {
+        let mut seen = HashSet::new();
+        let start = self.ids.len();
+        for k in keys {
+            if self.ids.len() - start >= UserModel::MAX_KEYS_PER_UNIT {
+                break;
+            }
+            if seen.insert(k.as_str()) {
+                let i = self.id(k);
+                self.ids.push(i);
+            }
+        }
+        if self.ids.len() > start {
+            self.ends.push(self.ids.len());
+        }
+    }
+
+    /// 段落の数。
+    pub fn units(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// ほかの段落を後ろに足す。
+    pub fn merge(&mut self, other: TopicCounts) {
+        let ids: Vec<u32> = other.strs.iter().map(|s| self.id(s)).collect();
+        let base = self.ids.len();
+        self.ids.extend(other.ids.iter().map(|&i| ids[i as usize]));
+        self.ends.extend(other.ends.iter().map(|&e| base + e));
+    }
+
+    fn paras(&self) -> impl Iterator<Item = &[u32]> + '_ {
+        let mut start = 0;
+        self.ends.iter().map(move |&e| {
+            let p = &self.ids[start..e];
+            start = e;
+            p
+        })
+    }
+
+    /// is_target が真の語の芯（同じ読みにほかの語がある、候補になる語）ごとに、同じ段落に偶然より多く出る語を選ぶ。
+    /// 組を数える表が大きくならないように、候補を batches 回に分けて数える（結果は同じ）。
+    pub fn finish(&self, is_target: impl Fn(&str) -> bool, opt: TopicOpts, batches: usize) -> TopicTable {
+        let n = self.units();
+        let mut df = vec![0u32; self.strs.len()];
+        for p in self.paras() {
+            for &i in p {
+                df[i as usize] += 1;
+            }
+        }
+        let target: Vec<bool> =
+            self.strs.iter().enumerate().map(|(i, s)| df[i] >= opt.min_pair && is_target(s)).collect();
+        let st = |i: u32| self.strs.get_index(i as usize).unwrap().as_str();
+        let lr = |c: u32, t: u32, k: u32| (c as f64 * n as f64 / (df[t as usize] as f64 * df[k as usize] as f64)).ln();
+        let batches = batches.max(1) as u32;
+        let mut kept: Vec<(u32, u32, u32)> = Vec::new();
+        for b in 0..batches {
+            let mut cnt: HashMap<(u32, u32), u32> = HashMap::new();
+            for p in self.paras() {
+                for &t in p.iter().filter(|&&t| target[t as usize] && t % batches == b) {
+                    for &k in p {
+                        if k != t && df[k as usize] >= opt.min_pair {
+                            *cnt.entry((t, k)).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let mut by: HashMap<u32, Vec<(f64, u32, u32)>> = HashMap::new();
+            for ((t, k), c) in cnt {
+                if c < opt.min_pair || lr(c, t, k) < opt.min_lr {
+                    continue;
+                }
+                let g = g2(c, df[t as usize], df[k as usize], n as u32);
+                if g >= opt.min_g2 {
+                    by.entry(t).or_default().push((g, k, c));
+                }
+            }
+            for (t, mut v) in by {
+                // G² の大きい順（同点は文字の順）
+                v.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then_with(|| st(x.1).cmp(st(y.1))));
+                kept.extend(v.into_iter().take(opt.top).map(|(_, k, c)| (t, k, c)));
+            }
+        }
+        let mut used: Vec<u32> = kept.iter().flat_map(|&(t, k, _)| [t, k]).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut out = TopicTable {
+            units: n as u32,
+            df: used.iter().map(|&i| (st(i).to_string(), df[i as usize])).collect(),
+            pairs: kept.into_iter().map(|(t, k, c)| (st(t).to_string(), st(k).to_string(), c)).collect(),
+        };
+        out.df.sort_unstable();
+        out.pairs.sort_unstable();
+        out
+    }
+}
+
 /// 1 つの鍵の表記と回数（ファイルの順）。
 pub struct Counts<'a> {
     m: &'a BaseModel,
@@ -217,12 +394,36 @@ impl BaseModel {
         self.find(&self.words, reading, "", "")
     }
 
+    /// 話題：段落の数（話題の表がなければ 0）。
+    pub fn topic_units(&self) -> u32 {
+        self.topic.units
+    }
+
+    /// 話題：語の芯が出た段落の数（記録がなければ 0）。
+    pub fn key_units(&self, key: &str) -> u32 {
+        let df = &self.topic.df;
+        df.binary_search_by(|x| self.str(x.0).cmp(key)).map_or(0, |i| df[i].1)
+    }
+
+    /// 話題：候補の語の芯 target と文脈の語の芯 context が両方出た段落の数（残した組でなければ 0）。
+    pub fn cooc(&self, target: &str, context: &str) -> u32 {
+        let tp = &self.topic;
+        let Ok(i) = tp.targets.binary_search_by(|x| self.str(x.0).cmp(target)) else {
+            return 0;
+        };
+        let (_, first, count) = tp.targets[i];
+        let ctx = &tp.ctx[first as usize..(first + count) as usize];
+        ctx.binary_search_by(|x| self.str(x.0).cmp(context)).map_or(0, |j| ctx[j].1)
+    }
+
     pub fn sizes(&self) -> Sizes {
         Sizes {
             readings: self.uni.keys.len(),
             pairs: self.bi.keys.len(),
             triples: self.tri.keys.len(),
             words: self.words.recs.len(),
+            topic_keys: self.topic.targets.len(),
+            topic_pairs: self.topic.ctx.len(),
         }
     }
 
@@ -236,7 +437,7 @@ impl BaseModel {
     /// 基礎の記録の中身（ファイルの文字列）から読む。
     pub fn parse(text: &str) -> Result<BaseModel> {
         let mut lines = text.split_terminator('\n');
-        if !matches!(lines.next(), Some(HEADER | HEADER_V1)) {
+        if !lines.next().is_some_and(|h| h == HEADER || HEADERS_OLD.contains(&h)) {
             bail!("基礎の記録の形ではありません");
         }
         let mut m = BaseModel::default();
@@ -252,10 +453,31 @@ impl BaseModel {
         // 表ごとに、鍵と表記をファイルの順に入れ、あとで鍵だけを鍵の順に並べる（同じ鍵の行は続いている）
         let mut tables: [Table; 4] = Default::default();
         let mut last: [(&str, &str, &str); 4] = Default::default();
+        // 話題の表：(語の芯, 段落の数) と (候補, 文脈の語, 段落の数)
+        let mut df: Vec<(Span, u32)> = Vec::new();
+        let mut pairs: Vec<(Span, Span, u32)> = Vec::new();
         for line in lines {
             let mut f = line.split('\t');
             let mut next = || f.next().with_context(|| format!("基礎の記録の行の形が違います：{line}"));
-            let (t, a, b, c) = match next()? {
+            let kind = next()?;
+            if matches!(kind, "n" | "k" | "c") {
+                let mut sp = |x| intern(&mut seen, &mut m.pool, x);
+                let num = |x: &str| x.parse::<u32>().with_context(|| format!("回数が読めません：{line}"));
+                match kind {
+                    "n" => m.topic.units = num(next()?)?,
+                    "k" => {
+                        let k = sp(next()?);
+                        df.push((k, num(next()?)?));
+                    }
+                    _ => {
+                        let (t, k) = (next()?, next()?);
+                        let (t, k) = (sp(t), sp(k));
+                        pairs.push((t, k, num(next()?)?));
+                    }
+                }
+                continue;
+            }
+            let (t, a, b, c) = match kind {
                 "u" => (0, next()?, "", ""),
                 "b" => (1, next()?, next()?, ""),
                 "t" => (2, next()?, next()?, next()?),
@@ -297,12 +519,37 @@ impl BaseModel {
         }
         let [uni, bi, tri, words] = tables;
         (m.uni, m.bi, m.tri, m.words) = (uni, bi, tri, words);
+        if !df.windows(2).all(|w| st(w[0].0) < st(w[1].0)) {
+            df.sort_unstable_by(|x, y| st(x.0).cmp(st(y.0)));
+            if let Some(w) = df.windows(2).find(|w| st(w[0].0) == st(w[1].0)) {
+                bail!("基礎の記録に同じ語の芯が 2 か所あります：{}", st(w[0].0));
+            }
+        }
+        let pkey = |x: &(Span, Span, u32)| (st(x.0), st(x.1));
+        if !pairs.windows(2).all(|w| pkey(&w[0]) < pkey(&w[1])) {
+            pairs.sort_unstable_by(|x, y| pkey(x).cmp(&pkey(y)));
+            if let Some(w) = pairs.windows(2).find(|w| pkey(&w[0]) == pkey(&w[1])) {
+                let (a, b) = pkey(&w[0]);
+                bail!("基礎の記録に同じ話題の組が 2 か所あります：{a} {b}");
+            }
+        }
+        for (i, &(t, k, c)) in pairs.iter().enumerate() {
+            if m.topic.targets.last().is_none_or(|x| st(x.0) != st(t)) {
+                m.topic.targets.push((t, i as u32, 0));
+            }
+            m.topic.targets.last_mut().unwrap().2 += 1;
+            m.topic.ctx.push((k, c));
+        }
+        m.topic.df = df;
+        m.topic.df.shrink_to_fit();
+        m.topic.targets.shrink_to_fit();
+        m.topic.ctx.shrink_to_fit();
         m.pool.shrink_to_fit();
         Ok(m)
     }
 
-    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri）。
-    pub fn write(model: &UserModel, tri: &TriCounts, path: &Path) -> Result<()> {
+    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri、話題の表）。
+    pub fn write(model: &UserModel, tri: &TriCounts, topic: &TopicTable, path: &Path) -> Result<()> {
         if let Some(d) = path.parent() {
             fs::create_dir_all(d)?;
         }
@@ -347,6 +594,15 @@ impl BaseModel {
                 }
             }
         }
+        if topic.units > 0 {
+            writeln!(w, "n\t{}", topic.units)?;
+            for (k, n) in topic.df.iter().filter(|x| ok(&x.0)) {
+                writeln!(w, "k\t{k}\t{n}")?;
+            }
+            for (t, k, n) in topic.pairs.iter().filter(|x| ok(&x.0) && ok(&x.1)) {
+                writeln!(w, "c\t{t}\t{k}\t{n}")?;
+            }
+        }
         w.flush()?;
         Ok(())
     }
@@ -375,7 +631,30 @@ mod tests {
         t2.add("肩", "を", "いためる", "傷める", Cls::V, 1);
         tri.merge(t2);
         tri.prune(2);
-        BaseModel::write(&m, &tri, &p).unwrap();
+        let mut tc = TopicCounts::new();
+        for para in [
+            &["熱帯魚", "水槽", "観賞"][..],
+            &["熱帯魚", "観賞"],
+            &["映画", "鑑賞"],
+            &["映画", "鑑賞", "音楽"],
+            &["水槽"],
+        ] {
+            tc.add(&para.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        }
+        tc.add(&[]); // 語のない段落は数えない
+        let mut t2 = TopicCounts::new();
+        t2.add(&["映画".to_string(), "観賞".to_string(), "映画".to_string()]);
+        tc.merge(t2);
+        assert_eq!(tc.units(), 6);
+        let opt = TopicOpts { min_pair: 2, min_lr: 0.0, min_g2: 0.0, top: 1 };
+        let topic = tc.finish(|k| k == "観賞" || k == "鑑賞", opt, 2);
+        // 観賞：熱帯魚 2 段落（6×2/(3×2) → log 2）・映画 1 段落（捨てる）。鑑賞：映画 2 段落（6×2/(2×3) → log 2）
+        assert_eq!(topic.units, 6);
+        assert_eq!(
+            topic.pairs,
+            vec![("観賞".to_string(), "熱帯魚".to_string(), 2), ("鑑賞".to_string(), "映画".to_string(), 2)]
+        );
+        BaseModel::write(&m, &tri, &topic, &p).unwrap();
         let b = BaseModel::open(&p).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let u = b.uni("さら").unwrap();
@@ -389,6 +668,11 @@ mod tests {
         let c = b.tri("肩", "を", "いためる").unwrap();
         assert_eq!((c.get("痛める", Cls::V), c.get("傷める", Cls::V)), (6, 0));
         assert!(b.tri("野菜", "を", "いため").is_none());
-        assert_eq!(b.sizes(), Sizes { readings: 2, pairs: 1, triples: 2, words: 1 });
+        assert_eq!(b.sizes(), Sizes { readings: 2, pairs: 1, triples: 2, words: 1, topic_keys: 2, topic_pairs: 2 });
+        assert_eq!((b.topic_units(), b.key_units("観賞"), b.key_units("映画"), b.key_units("水槽")), (6, 3, 3, 0));
+        assert_eq!(
+            (b.cooc("観賞", "熱帯魚"), b.cooc("鑑賞", "映画"), b.cooc("観賞", "映画"), b.cooc("映画", "鑑賞")),
+            (2, 2, 0, 0)
+        );
     }
 }

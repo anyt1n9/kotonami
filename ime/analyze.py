@@ -61,6 +61,11 @@ def word_key(surface: str) -> Optional[str]:
     return k if k and _HAS_KANJI_KATA.search(k) else None
 
 
+def skeleton(key: str) -> str:
+    """語の芯から送りがな（ひらがな）を除いた骨組み。受け付 → 受付、見積も → 見積（送りがなだけが違う書き方をそろえる）。"""
+    return ''.join(ch for ch in key if not _okuri(ch))
+
+
 def has_kanji(s: str) -> bool:
     return bool(_HAS_KANJI.search(s))
 

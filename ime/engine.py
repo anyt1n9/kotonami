@@ -14,6 +14,7 @@
   - 直前の語（bi）    : 「傘を」のあとの「さす」は「差す」、のように並びで選ぶ
   - 話題（topic）     : 文脈の語 1 つ 1 つについて、あなたの過去の文章でその候補と同じ段落に
                         「偶然より出やすいか・出にくいか」を足し合わせる（単純ベイズ。記録の少ない候補は中立に）
+  - 文脈（基礎の話題）: 同じことを一般の文章で（熱帯魚の話なら 観賞、映画の話なら 鑑賞）。はじめて書く話題でも効く
   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 
 区切り方まで学習で動かすと、辞書のコストは品詞ごとに基準が違う（助詞・接尾語はコスト 0 など）ため、
@@ -28,7 +29,7 @@ from typing import Optional
 
 import numpy as np
 
-from .analyze import Analyzer, has_kanji, sentences, stem, word_key
+from .analyze import Analyzer, has_kanji, sentences, skeleton, stem, word_key
 from .base import BaseModel
 from .dictionary import SystemDictionary
 from .user_model import BOS, NUM, UserModel
@@ -61,6 +62,8 @@ class Params:
     base_word_w: float = 500.0
     base_tri: float = 50.0     # 基礎：直前の語が助詞のとき、その前の内容語と助詞のあとの頻度について、base_beta と同じ
     base_cap_tri: float = 40.0  # 同上の回数の上限
+    w_base_topic: float = 1.0  # 基礎の話題（一般の文章で、文脈の語が候補と同じ段落に偶然より出やすいか）の強さ。0 なら使わない
+    base_topic_cap: float = 5.0  # 基礎の話題：1 語の対数比の上限（まれな語どうしの組が強く効きすぎないように）
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
@@ -93,6 +96,7 @@ class Candidate:
     score: float
     rid: int = 0
     why: str = ''   # 何で上がったか（「頻度」「直前の語」「話題」「繰り返し」）
+    cls: str = ''   # 品詞の粗い分類（辞書の左 ID から）
 
 
 @dataclass
@@ -110,8 +114,12 @@ class _Scorer:
         self.p = conv.params
         self.user = conv.user if self.p.use_user else None
         self.base = conv.base if self.p.use_base else None
-        self.ctx = ctx if (ctx and self.p.use_context and conv.user) else None
+        # 文脈は、あなたの記録か基礎の話題があるときに使う
+        base_topic = bool(self.p.w_base_topic) and self.base is not None and self.base.units > 0
+        self.ctx = ctx if (ctx and self.p.use_context and (conv.user or base_topic)) else None
+        self.local: list[str] = []  # 同じ読みの中のほかの区切りの語の芯（話題だけに使う）
         self._topic: dict[str, float] = {}
+        self._base_topic: dict[str, float] = {}
         self._ents: dict[str, list] = {}
 
     def all_entries(self, r: str) -> list:
@@ -169,6 +177,25 @@ class _Scorer:
             ents = ents[: self.p.lattice_limit]
         return ents
 
+    def set_local(self, keys: list[str]) -> None:
+        """同じ読みの中のほかの区切りの語の芯を変える（話題の計算を覚え直す）。"""
+        if keys != self.local:
+            self.local = keys
+            self._topic.clear()
+            self._base_topic.clear()
+
+    def context_words(self) -> list:
+        """話題の手がかり：(語の芯, 近さの重み)。カーソルの前の文章の語と、同じ読みの中のほかの区切りの語（重み 1）。"""
+        out = list(self.ctx.weights.items())
+        idx = {k: i for i, (k, _) in enumerate(out)}
+        for k in self.local:
+            if k in idx:
+                out[idx[k]] = (k, 1.0)
+            else:
+                idx[k] = len(out)
+                out.append((k, 1.0))
+        return out
+
     def topic(self, key: str) -> float:
         """文脈が key（候補の語の芯）をどれだけ支持するか：近さ × log( P(文脈の語 | key) / P(文脈の語) ) の、正の上位 3 つの平均。
 
@@ -177,11 +204,13 @@ class _Scorer:
         """
         if key not in self._topic:
             u = self.c.user
+            if u is None:  # 基礎の話題だけで文脈を使うとき
+                return 0.0
             n = max(u.n_units, 1)
             ks = u.key_count.get(key, 0)
             vals = []
             if ks:
-                for ck, w in self.ctx.weights.items():
+                for ck, w in self.context_words():
                     kw = u.key_count.get(ck, 0)
                     c = u.cooc[ck].get(key, 0) if ck in u.cooc else 0
                     if ck == key or not kw or not c:
@@ -193,6 +222,30 @@ class _Scorer:
             vals.sort(reverse=True)
             self._topic[key] = sum(vals[:3]) / 3.0  # 強い上位 3 語の平均（多い文脈ほど得をしないように）
         return self._topic[key]
+
+    def base_topic(self, key: str) -> float:
+        """基礎の話題：topic と同じ計算を、一般の文章で数えた段落の組で行う（1 語の対数比は base_topic_cap まで）。"""
+        if key not in self._base_topic:
+            b = self.base if self.p.w_base_topic else None
+            vals = []
+            ks = b.key_units.get(key, 0) if b else 0
+            if b and b.units > 0 and ks:
+                n = b.units
+                row = b.cooc.get(key, {})
+                for ck, w in self.context_words():
+                    if ck == key:
+                        continue
+                    c = row.get(ck, 0)
+                    kw = b.key_units.get(ck, 0) if c else 0
+                    if not kw:
+                        continue
+                    pw = kw / n
+                    lr = math.log((c + self.p.mu * pw) / (ks + self.p.mu) / pw)
+                    if lr > 0:
+                        vals.append(w * min(lr, self.p.base_topic_cap))
+            vals.sort(reverse=True)
+            self._base_topic[key] = sum(vals[:3]) / 3.0
+        return self._base_topic[key]
 
     def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict) -> None:
         """表記：ひらがなの候補と漢字の候補のあいだで確率を移す。
@@ -299,14 +352,26 @@ class _Scorer:
             keyed = {s: k for s, k in keyed.items() if k}
         final = {s: -T * math.log(max(p[s], 1e-300)) for s in scored}
         if len(keyed) >= 2:
-            t = {s: self.topic(k) for s, k in keyed.items()}
+            # 話題は、あなたの記録の分と基礎の分を重みをつけて足したもの
+            t = {s: self.p.w_topic * self.topic(k) for s, k in keyed.items()}
+            raw = {s: self.p.w_base_topic * self.base_topic(k) for s, k in keyed.items()}
+            # 送りがなだけが違う候補（受け付け・受付）は同じ語の書き方の違いなので、どちらで書くかは基礎の話題では決めない。
+            # 骨組みが同じ候補どうしは、基礎の話題を確率の重みで平均したものにする
+            sk = {s: skeleton(k) for s, k in keyed.items()}
+            b = {}
+            for s in keyed:
+                g = [x for x in keyed if sk[x] == sk[s]]
+                pw = sum(p[x] for x in g)
+                b[s] = raw[s] if len(g) == 1 or pw <= 0 else sum(p[x] * raw[x] for x in g) / pw
             c = {s: self.ctx.weights.get(k, 0.0) for s, k in keyed.items()}
-            tmax, cmax = max(t.values()), max(c.values())
+            tmax, bmax, cmax = max(t.values()), max(b.values()), max(c.values())
             for s in keyed:
                 # 文脈に合う候補・いま書いている文書にもう出た語を上げる（区切り方は変えない）
-                final[s] -= T * self.p.w_topic * t[s] + self.p.w_cache * c[s]
+                final[s] -= T * (t[s] + b[s]) + self.p.w_cache * c[s]
                 if t[s] > 0 and t[s] == tmax:
                     why[s].append('話題')
+                if b[s] > 0 and b[s] == bmax:
+                    why[s].append('文脈')
                 if c[s] > 0 and c[s] == cmax:
                     why[s].append('文書に既出')
             # ひらがなの候補（語の芯がないので話題を測れない）は、漢字の候補の話題・繰り返しを確率の重みで平均したもの。
@@ -315,10 +380,11 @@ class _Scorer:
                 pw = sum(p[s] for s in keyed)
                 if pw > 0:
                     at = sum(p[s] * t[s] for s in keyed) / pw
+                    ab = sum(p[s] * b[s] for s in keyed) / pw
                     ac = sum(p[s] * c[s] for s in keyed) / pw
-                    final[r] -= T * self.p.w_topic * at + self.p.w_cache * ac
+                    final[r] -= T * (at + ab) + self.p.w_cache * ac
         ranked = sorted(final.items(), key=lambda kv: kv[1])
-        return [Candidate(s, v, scored[s][1], '・'.join(why[s])) for s, v in ranked]
+        return [Candidate(s, v, scored[s][1], '・'.join(why[s]), scored[s][2]) for s, v in ranked]
 
 
 class Converter:
@@ -335,13 +401,27 @@ class Converter:
         """prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model.prev_marker）。"""
         sc = _Scorer(self, ctx)
         path, rd, lid = self._segment(sc, reading)
-        segs = []
-        prev_rid, prev_surface, prev2 = 0, prev, ''   # 直前の語と、その前の語（はじめは無い）
-        for k, nd in enumerate(path):
-            next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
-            cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, prev2, next_lid)
-            segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
-            prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
+        # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
+        # 話題の手がかりにする（その区切り自身の語は入れない）
+        passes = 2 if sc.ctx and len(path) >= 2 else 1
+        keys: list = []
+        for ps in range(passes):
+            segs = []
+            prev_rid, prev_surface, prev2 = 0, prev, ''   # 直前の語と、その前の語（はじめは無い）
+            for k, nd in enumerate(path):
+                if ps == 1:
+                    local: list[str] = []
+                    for j, x in enumerate(keys):
+                        if j != k and x and x not in local:
+                            local.append(x)
+                    sc.set_local(local)
+                next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
+                cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, prev2, next_lid)
+                segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
+                prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
+            if ps == 0 and passes == 2:
+                keys = [word_key(sg.candidates[0].surface) if sg.candidates[0].cls in CONTENT_CLASSES else None
+                        for sg in segs]
         return segs
 
     def _segment(self, sc: _Scorer, reading: str):
@@ -444,7 +524,8 @@ class Converter:
                 v = base + c.score - 150 * (len(r) - len(prefix)) - T * math.log1p(used.get(c.surface, 0))
                 k = word_key(c.surface)
                 if sc.ctx and k:
-                    v -= T * self.params.w_topic * sc.topic(k) + self.params.w_cache * sc.ctx.weights.get(k, 0.0)
+                    v -= (T * (self.params.w_topic * sc.topic(k) + self.params.w_base_topic * sc.base_topic(k))
+                          + self.params.w_cache * sc.ctx.weights.get(k, 0.0))
                 if c.surface not in scores or v < scores[c.surface][0]:
                     scores[c.surface] = (v, c.why)
         ranked = sorted(scores.items(), key=lambda kv: kv[1][0])[:n]

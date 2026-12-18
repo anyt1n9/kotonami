@@ -1,20 +1,25 @@
 //! 一般の文章から、基礎の記録（多くの人の書き方）を作る。
 //!
-//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4] 文章 … [--tri 文章 …]
+//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4]
+//!         [--topic-min 5] [--topic-lr 1.0] [--topic-g2 20] [--topic-top 50] 文章 … [--tri 文章 …]
 //! 文章は、1 行 1 段落のテキストか、Wiki-40B の TFRecord（名前に .tfrecord を含むもの。scripts/build_base.sh が取ってくる）。
 //! あなたの記録と同じ数え方で数え（読みごとの表記・直前の語ごとの表記・辞書にない名詞）、助詞のあとの語は
 //! その前の内容語・助詞との組でも数える。min 回より少ないものは捨てる（基礎の記録を小さくする）。
 //! --tri のあとの文章（青空文庫のように、表記が今と違う文章）は、助詞の前の内容語との組だけに数える
 //! （「傘を」のあとの「さす」のような語の選び方は今と同じでも、読みごとの表記（坐る・積った）は古いため）。
+//! 話題の基礎：同じ読みにほかの語がある語（観賞・鑑賞・干渉）ごとに、同じ段落に偶然より多く出る語の芯を、
+//! 両方が出た段落が --topic-min 以上・対数比が --topic-lr 以上・対数尤度比 G² が --topic-g2 以上のものから、
+//! G² の大きい順に --topic-top 語まで残す（--tri の文章は使わない）。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::{Analyzer, Unit};
-use kotonami_engine::base::{BaseModel, TriCounts};
+use kotonami_engine::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
 use kotonami_engine::dictionary::SystemDictionary;
-use kotonami_engine::text::{sentences, splitlines};
+use kotonami_engine::text::{sentences, splitlines, word_key};
 use kotonami_engine::user_model::UserModel;
 use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
 
@@ -130,8 +135,30 @@ fn paras(text: &str, only: bool) -> Vec<(&str, bool)> {
     splitlines(text).into_iter().filter(|l| !l.trim().is_empty()).map(|l| (l, only)).collect()
 }
 
+/// 話題の候補にする語の芯：同じ読みに、min 回以上出た内容語の芯が 2 つ以上あるもの（かんしょう → 観賞・鑑賞・干渉）。
+fn topic_targets(m: &UserModel, min: u32) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for c in m.uni.values() {
+        let mut keys: Vec<(&str, u32)> = Vec::new();
+        for (k, &n) in c.iter().filter(|x| x.0 .1.is_content()) {
+            if let Some(w) = word_key(&k.0) {
+                match keys.iter_mut().find(|x| x.0 == w) {
+                    Some(x) => x.1 += n,
+                    None => keys.push((w, n)),
+                }
+            }
+        }
+        keys.retain(|x| x.1 >= min);
+        if keys.len() >= 2 {
+            out.extend(keys.into_iter().map(|x| x.0.to_string()));
+        }
+    }
+    out
+}
+
 fn main() -> Result<()> {
     let (mut out, mut min, mut threads, mut files, mut tri_files) = (None, 5u32, 4usize, Vec::new(), Vec::new());
+    let mut topt = TopicOpts { min_pair: 5, min_lr: 1.0, min_g2: 20.0, top: 50 };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -139,6 +166,10 @@ fn main() -> Result<()> {
             "--min" => min = it.next().context("--min のあとに数がありません")?.parse()?,
             "--threads" => threads = it.next().context("--threads のあとに数がありません")?.parse::<usize>()?.max(1),
             "--tri" => tri_files.push(PathBuf::from(it.next().context("--tri のあとにファイルがありません")?)),
+            "--topic-min" => topt.min_pair = it.next().context("--topic-min のあとに数がありません")?.parse()?,
+            "--topic-lr" => topt.min_lr = it.next().context("--topic-lr のあとに数がありません")?.parse()?,
+            "--topic-g2" => topt.min_g2 = it.next().context("--topic-g2 のあとに数がありません")?.parse()?,
+            "--topic-top" => topt.top = it.next().context("--topic-top のあとに数がありません")?.parse()?,
             s if s.starts_with("--") => bail!("知らない引数です：{s}"),
             _ => files.push(PathBuf::from(a)),
         }
@@ -171,25 +202,27 @@ fn main() -> Result<()> {
         chunks.last_mut().unwrap().push(*l);
     }
     let dic = sudachi_dic(&data);
-    let models: Vec<(UserModel, TriCounts)> = std::thread::scope(|s| {
+    let models: Vec<(UserModel, TriCounts, TopicCounts)> = std::thread::scope(|s| {
         let hs: Vec<_> = chunks
             .iter()
             .map(|chunk| {
                 let (sysdict, dic) = (&sysdict, &dic);
-                s.spawn(move || -> Result<(UserModel, TriCounts)> {
+                s.spawn(move || -> Result<(UserModel, TriCounts, TopicCounts)> {
                     let mut analyzer = Analyzer::open(dic)?;
-                    let (mut m, mut tri) = (UserModel::new(), TriCounts::new());
+                    let (mut m, mut tri, mut topic) = (UserModel::new(), TriCounts::new(), TopicCounts::new());
                     for &(line, only) in chunk {
+                        let mut keys = Vec::new();
                         for sent in sentences(line) {
                             let a = analyzer.tokens(&sent, Unit::A);
                             if !only {
                                 let c = analyzer.tokens(&sent, Unit::C);
-                                m.learn_tokens(&a, &c, sysdict);
+                                keys.extend(m.learn_tokens(&a, &c, sysdict));
                             }
                             tri.count(&a);
                         }
+                        topic.add(&keys);
                     }
-                    Ok((m, tri))
+                    Ok((m, tri, topic))
                 })
             })
             .collect();
@@ -199,22 +232,28 @@ fn main() -> Result<()> {
     drop(text);
     drop(tri_text);
     let mut models = models.into_iter();
-    let (mut base, mut tri) = models.next().unwrap_or_default();
-    for (m, t) in models {
+    let (mut base, mut tri, mut topic) = models.next().unwrap_or_default();
+    for (m, t, p) in models {
         base.merge(m);
         tri.merge(t);
+        topic.merge(p);
     }
     base.prune(min);
     tri.prune(min);
-    BaseModel::write(&base, &tri, &out)?;
+    let targets = topic_targets(&base, topt.min_pair);
+    let topic = topic.finish(|k| targets.contains(k), topt, 8);
+    BaseModel::write(&base, &tri, &topic, &out)?;
     let z = BaseModel::open(&out)?.sizes();
     eprintln!(
-        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）",
+        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）・話題 {} 語 {} 組（段落 {}）",
         out.display(),
         z.readings,
         z.pairs,
         z.triples,
-        z.words
+        z.words,
+        z.topic_keys,
+        z.topic_pairs,
+        topic.units
     );
     Ok(())
 }

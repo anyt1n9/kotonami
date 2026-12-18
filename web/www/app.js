@@ -211,7 +211,7 @@ function renderCands() {
       return `<li class="${i === k ? 'on' : ''}" data-k="${i}"><b>${j + 1}</b><span>${esc(x.s)}</span>${x.why ? `<small>${esc(x.why)}</small>` : ''}</li>`;
     }).join('');
     const pages = Math.ceil(n / PAGE);
-    box.innerHTML = `<h2>「${esc(g.r)}」の候補（${c.segs.length} つの区切りの ${c.focus + 1} つ目${pages > 1 ? `。${pages} ページの ${page + 1} ページ目` : ''}）</h2><ol>${items}</ol>`;
+    box.innerHTML = `<h2>「${esc(g.r)}」の候補（区切り ${c.focus + 1}／${c.segs.length}${pages > 1 ? `・${page + 1}／${pages} ページ` : ''}）</h2><ol>${items}</ol>`;
     return;
   }
   if (st.preds.length) {
