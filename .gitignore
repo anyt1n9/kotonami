@@ -12,3 +12,5 @@ data/sudachi/
 # 基礎の記録（scripts/build_base.sh で作る。元の文章のライセンス CC BY-SA 3.0 の全文と出典も一緒に置く）
 data/base/
 web/dist/
+# AI に作ってもらった確かめの文（scripts/prepare_tests.py。各 AI の規約を確かめるまで、リポジトリには入れない）
+data/tests/

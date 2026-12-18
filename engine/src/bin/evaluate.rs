@@ -13,6 +13,7 @@
 //! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 //! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
+//! --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。
 
 use std::fs;
 use std::io::Write;
@@ -38,12 +39,13 @@ struct Args {
     conds: String,
     docs: bool,
     whole: bool,
+    alts: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
-    let (mut no_base, mut conds, mut docs, mut whole) = (false, "ABCD".to_string(), false, false);
+    let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -65,6 +67,7 @@ fn parse_args() -> Result<Args> {
             "--conds" => conds = it.next().context("--conds のあとに条件（ABCDE）がありません")?,
             "--docs" => docs = true,
             "--whole" => whole = true,
+            "--alts" => alts = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -79,6 +82,7 @@ fn parse_args() -> Result<Args> {
         conds,
         docs,
         whole,
+        alts,
     })
 }
 
@@ -128,7 +132,7 @@ fn main() -> Result<()> {
         }
         Ok(serde_json::from_value(serde_json::Value::Object(m))?)
     };
-    let test = lines(&test_text, &mut analyzer, args.docs, args.whole);
+    let test = lines(&test_text, &mut analyzer, args.docs, args.whole, args.alts);
     let mut collect = Collect::new();
     let c = &mut collect;
     // 条件：(印, 名前, あなたの記録（None は使わない・Some(false) は空の記録・Some(true) は学習した記録）, 変える値, 打ちながら学ぶ)

@@ -10,9 +10,10 @@
   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
   E 辞書（＋基礎）＋文脈。あなたの記録はまだ空（はじめて使うとき。基礎の話題と文書内の繰り返しだけが効く）
 
-使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs] [--whole]
+使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs] [--whole] [--alts]
   --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）
   --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）
+  --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする
 """
 from __future__ import annotations
 
@@ -43,15 +44,65 @@ def lev(a: str, b: str) -> int:
     return prev[-1]
 
 
-def iter_lines(text: str, analyzer: Analyzer, docs: bool = False, whole: bool = False):
-    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列)。docs なら空の行で文書を分ける。
-    whole なら、句読点で分けずに 1 文（ほかの記号・英数字までのまとまり）を 1 つとして確かめる。"""
+def parse_alts(line: str):
+    """「{聞|聴}いて」のような、どれも正しい書き方の印を読み、(最初の書き方にした行, [(始め, 終わり, 書き方)]) を返す。
+    始めと終わりは、最初の書き方にした行の中の文字の位置。| のない {…}・空の書き方・閉じていない { は、そのまま残す。"""
+    out, groups, rest = '', [], line
+    while (i := rest.find('{')) >= 0:
+        out += rest[:i]
+        after = rest[i + 1:]
+        js = [k for k in (after.find('{'), after.find('}')) if k >= 0]
+        if js and after[min(js)] == '}':
+            parts = after[:min(js)].split('|')
+            if len(parts) >= 2 and all(parts):
+                start = len(out)
+                out += parts[0]
+                groups.append((start, len(out), parts))
+                rest = after[min(js) + 1:]
+                continue
+        out += '{'
+        rest = after
+    return out + rest, groups
+
+
+def variants(s: str, a: int, groups) -> list[str]:
+    """行の a 文字目から始まる s の中にある書き方の組から、s のほかの書き方を作る（最大 64 通り）。"""
+    b = a + len(s)
+    outs, pos = [''], 0
+    for gs, ge, parts in groups:
+        if gs >= a and ge <= b:
+            mid = s[pos:gs - a]
+            outs = [o + mid + p for o in outs for p in parts][:64]
+            pos = ge - a
+    v = []
+    for o in outs:
+        o += s[pos:]
+        if o != s and o not in v:
+            v.append(o)
+    return v
+
+
+def reading_of(analyzer: Analyzer, s: str) -> str:
+    """句の読み（whole のときの句読点は、そのまま）。書き方の読みが同じかを確かめるのに使う。"""
+    return ''.join(t.surface if t.surface in PUNCT else (t.reading if t.reading is not None else t.surface)
+                   for t in analyzer.tokens(s, 'A'))
+
+
+def iter_lines(text: str, analyzer: Analyzer, docs: bool = False, whole: bool = False, alts: bool = False):
+    """行ごとに、(その行の句の一覧, 行) を返す。句 = (読み, 表記, 文脈の文字列, 直前の語の印, ほかの書き方)。
+    docs なら空の行で文書を分ける。whole なら、句読点で分けずに 1 文（ほかの記号・英数字までのまとまり）を
+    1 つとして確かめる。alts なら「{聞|聴}いて」の印を読む（行は最初の書き方にして返す）。"""
     so_far = ''
-    for line in text.splitlines():
+    for raw in text.splitlines():
+        line, groups = parse_alts(raw) if alts else (raw, [])
         if docs and not line.strip():
             so_far = ''
         items = []
+        cursor = 0
         for sent in sentences(line):
+            off = line.find(sent, cursor)  # この文が行の何文字目から始まるか
+            if off >= 0:
+                cursor = off + len(sent)
             consumed = ''
             cur = []
 
@@ -60,8 +111,10 @@ def iter_lines(text: str, analyzer: Analyzer, docs: bool = False, whole: bool = 
                     r = ''.join(t.reading for t in cur)
                     s = ''.join(t.surface for t in cur)
                     if len(r) >= 3 and has_kanji(s):
-                        items.append((r, s, (so_far + consumed_before[0])[-300:],
-                                      prev_marker(consumed_before[0])))
+                        before = consumed_before[0]
+                        a = off + len(before) if off >= 0 else -1
+                        vs = variants(s, a, groups) if groups and a >= 0 and line[a:a + len(s)] == s else []
+                        items.append((r, s, (so_far + before)[-300:], prev_marker(before), vs))
                 cur.clear()
 
             consumed_before = ['']
@@ -79,6 +132,11 @@ def iter_lines(text: str, analyzer: Analyzer, docs: bool = False, whole: bool = 
                 consumed += t.surface
             flush()
             so_far += sent
+        for r, s, _, _, vs in items:
+            for v in vs:
+                rv = reading_of(analyzer, v)
+                if rv != r:
+                    print(f'読みが違う書き方：{v}（{rv}）／{s}（{r}）', file=sys.stderr)
         so_far += '\n'
         yield items, line
 
@@ -95,24 +153,27 @@ def load_base(path: str = '', no_base: bool = False):
     return None
 
 
-def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False, whole=False):
+def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False, whole=False,
+        alts=False):
     """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
     user = copy.deepcopy(start) if start is not None else None
     conv = Converter(sysdict, user, params, base)
     n = exact = chars = errs = 0
     t0 = time.time()
-    for items, line in iter_lines(test_text, analyzer, docs, whole):
-        for r, s, ctx_text, prev in items:
+    for items, line in iter_lines(test_text, analyzer, docs, whole, alts):
+        for r, s, ctx_text, prev, vs in items:
             ctx = (Context.from_text(ctx_text, analyzer, params.context_chars)
                    if params.use_context and user is not None else None)
             out = conv.convert_text(r, ctx, prev)
             n += 1
-            exact += out == s
-            e = lev(out, s)
-            errs += e
+            exact += out == s or out in vs
+            errs += min(lev(out, x) for x in (s, *vs))
             chars += len(s)
             if collect is not None:
-                collect.setdefault((r, s), {})[label] = out
+                d = collect.setdefault((r, s), {})
+                if vs and '許す' not in d:
+                    d['許す'] = '／'.join(vs)
+                d[label] = out
         if online and user is not None:
             user.learn_text(line, analyzer, sysdict)
     dt = time.time() - t0
@@ -131,6 +192,7 @@ def main() -> None:
     ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC。E もある）')
     ap.add_argument('--docs', action='store_true', help='テストの文章を空の行で別の文書に分ける')
     ap.add_argument('--whole', action='store_true', help='句読点で分けず、1 文ずつ変換して確かめる')
+    ap.add_argument('--alts', action='store_true', help='「{聞|聴}いて」のような印を読み、どの書き方でも正解にする')
     args = ap.parse_args()
 
     analyzer = Analyzer()
@@ -161,7 +223,8 @@ def main() -> None:
         ('E', 'E A＋文脈（記録は空）', False, {}, False),
     ]
     start = {None: None, False: UserModel(), True: user}
-    rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs, args.whole)
+    rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs, args.whole,
+                args.alts)
             for k, label, mine, kv, online in conds if k in args.conds]
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))

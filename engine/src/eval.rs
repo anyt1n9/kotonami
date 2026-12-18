@@ -3,6 +3,7 @@
 //! 学習に使っていない文章の各句（句読点・英数字で区切った日本語のまとまり）を、読みに戻してから変換し、
 //! 元の表記と一致するかを数える。カーソルの前の文脈は、その文書の中で前にある文章（最大 300 字）。
 //! Python の試作（evaluate.py）と同じ句を同じ順で作る。
+//! alts なら、「{聞|聴}いて」のように書いた所は、どの書き方でも正解にする（読みと文脈は最初の書き方で作る）。
 
 use std::time::Instant;
 
@@ -28,6 +29,63 @@ pub struct Item {
     pub context: String,
     /// 直前の語の印（<BOS>・<NUM>）
     pub prev: &'static str,
+    /// surface のほかに正解にする書き方（「{聞|聴}いて」の 聴いて）
+    pub alts: Vec<String>,
+}
+
+/// 書き方の組：(始め, 終わり, 書き方)。始めと終わりは、最初の書き方にした行の中のバイトの位置。
+pub type AltGroup = (usize, usize, Vec<String>);
+
+/// 「{聞|聴}いて」のような、どれも正しい書き方の印を読み、(最初の書き方にした行, 書き方の組) を返す。
+/// | のない {…}・空の書き方・閉じていない { は、そのままの文字として残す。
+pub fn parse_alts(line: &str) -> (String, Vec<AltGroup>) {
+    let (mut out, mut groups, mut rest) = (String::new(), Vec::new(), line);
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(j) = after.find(['{', '}']).filter(|&j| after.as_bytes()[j] == b'}') {
+            let parts: Vec<String> = after[..j].split('|').map(str::to_string).collect();
+            if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+                let start = out.len();
+                out.push_str(&parts[0]);
+                groups.push((start, out.len(), parts));
+                rest = &after[j + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after;
+    }
+    out.push_str(rest);
+    (out, groups)
+}
+
+/// 行の a バイト目から始まる s の中にある書き方の組から、s のほかの書き方を作る（最大 64 通り）。
+fn variants(s: &str, a: usize, groups: &[AltGroup]) -> Vec<String> {
+    let b = a + s.len();
+    let (mut outs, mut pos) = (vec![String::new()], 0);
+    for (gs, ge, parts) in groups.iter().filter(|g| g.0 >= a && g.1 <= b) {
+        let mid = &s[pos..gs - a];
+        outs = outs.iter().flat_map(|o| parts.iter().map(move |p| format!("{o}{mid}{p}"))).take(64).collect();
+        pos = ge - a;
+    }
+    let mut v: Vec<String> = Vec::new();
+    for o in outs {
+        let o = o + &s[pos..];
+        if o != s && !v.contains(&o) {
+            v.push(o);
+        }
+    }
+    v
+}
+
+/// 句の読み（whole のときの句読点は、そのまま）。書き方の読みが同じかを確かめるのに使う。
+fn reading_of(analyzer: &mut Analyzer, s: &str) -> String {
+    analyzer
+        .tokens(s, Unit::A)
+        .into_iter()
+        .map(|t| if PUNCT.contains(&t.surface.as_str()) { t.surface } else { t.reading.unwrap_or(t.surface) })
+        .collect()
 }
 
 /// 文字単位の編集距離。
@@ -49,15 +107,24 @@ const PUNCT: [&str; 2] = ["、", "。"];
 
 /// 行ごとに、(その行の句の一覧, 行) を返す。docs なら空の行で文書を分ける（前の文書を文脈にしない）。
 /// whole なら、句読点で分けずに 1 文（ほかの記号・英数字までのまとまり）を 1 つとして確かめる。
-pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool, whole: bool) -> Vec<(Vec<Item>, String)> {
+/// alts なら「{聞|聴}いて」の印を読む（行は最初の書き方にして返す。書き方で読みが変わるものは知らせる）。
+pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool, whole: bool, alts: bool) -> Vec<(Vec<Item>, String)> {
     let mut out = Vec::new();
     let mut so_far = String::new();
-    for line in splitlines(text) {
+    for raw in splitlines(text) {
+        let (line, groups) = if alts { parse_alts(raw) } else { (raw.to_string(), Vec::new()) };
+        let line = line.as_str();
         if docs && line.trim().is_empty() {
             so_far.clear();
         }
         let mut items = Vec::new();
+        let mut cursor = 0;
         for sent in sentences(line) {
+            // この文が行の何バイト目から始まるか（書き方の組を句に割り当てるため）
+            let off = line[cursor..].find(sent.as_str()).map(|i| cursor + i);
+            if let Some(o) = off {
+                cursor = o + sent.len();
+            }
             let mut consumed = String::new();
             let mut before = String::new(); // 今の句が始まる前までに読んだ文
             let mut cur: Vec<Token> = Vec::new();
@@ -67,11 +134,19 @@ pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool, whole: bool) -> Ve
                     let s: String = cur.iter().map(|t| t.surface.as_str()).collect();
                     if r.chars().count() >= 3 && has_kanji(&s) {
                         let ctx = format!("{so_far}{before}");
+                        let a = off.map(|o| o + before.len());
+                        let alts = match a {
+                            Some(a) if !groups.is_empty() && line.get(a..a + s.len()) == Some(s.as_str()) => {
+                                variants(&s, a, &groups)
+                            }
+                            _ => Vec::new(),
+                        };
                         items.push(Item {
                             reading: r,
                             surface: s,
                             context: last_chars(&ctx, 300).to_string(),
                             prev: prev_marker(before),
+                            alts,
                         });
                     }
                 }
@@ -94,6 +169,14 @@ pub fn lines(text: &str, analyzer: &mut Analyzer, docs: bool, whole: bool) -> Ve
             }
             flush(&mut cur, &before, &mut items);
             so_far.push_str(&sent);
+        }
+        for it in &items {
+            for v in &it.alts {
+                let r = reading_of(analyzer, v);
+                if r != it.reading {
+                    eprintln!("読みが違う書き方：{v}（{r}）／{}（{}）", it.surface, it.reading);
+                }
+            }
         }
         so_far.push('\n');
         out.push((items, line.to_string()));
@@ -158,11 +241,15 @@ pub fn run(
                 };
                 let out = conv.convert_text(&it.reading, ctx.as_ref(), it.prev);
                 n += 1;
-                exact += usize::from(out == it.surface);
-                errs += lev(&out, &it.surface);
+                exact += usize::from(out == it.surface || it.alts.contains(&out));
+                errs += std::iter::once(&it.surface).chain(&it.alts).map(|s| lev(&out, s)).min().unwrap_or(0);
                 chars += it.surface.chars().count();
                 if let Some(c) = collect.as_deref_mut() {
-                    c.entry((it.reading.clone(), it.surface.clone())).or_default().insert(label.to_string(), out);
+                    let e = c.entry((it.reading.clone(), it.surface.clone())).or_default();
+                    if !it.alts.is_empty() && !e.contains_key("許す") {
+                        e.insert("許す".to_string(), it.alts.join("／"));
+                    }
+                    e.insert(label.to_string(), out);
                 }
             }
         }
@@ -195,6 +282,21 @@ mod tests {
         assert_eq!(lev("観賞した", "鑑賞した"), 1);
         assert_eq!(lev("", "あい"), 2);
         assert_eq!(lev("かんじ", "かんじ"), 0);
+    }
+
+    #[test]
+    fn alternatives() {
+        let (line, g) = parse_alts("曲を{聞|聴}いて、{きれい|綺麗}な{音}だ{a|}。{x");
+        assert_eq!(line, "曲を聞いて、きれいな{音}だ{a|}。{x");
+        assert_eq!(g.len(), 2);
+        assert_eq!(&line[g[0].0..g[0].1], "聞");
+        assert_eq!(
+            variants("曲を聞いて、きれいな", 0, &g),
+            ["曲を聞いて、綺麗な", "曲を聴いて、きれいな", "曲を聴いて、綺麗な"]
+        );
+        // 句の外の組は使わない
+        assert_eq!(variants("聞いて", 6, &g), ["聴いて"]);
+        assert!(variants("きれいな", 18, &g[..1]).is_empty());
     }
 
     #[test]
