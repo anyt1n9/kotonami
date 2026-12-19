@@ -66,6 +66,11 @@ def skeleton(key: str) -> str:
     return ''.join(ch for ch in key if not _okuri(ch))
 
 
+def is_kanji_or_kata(c: str) -> bool:
+    """漢字かカタカナか（語の芯に入る字）。"""
+    return bool(_HAS_KANJI_KATA.match(c))
+
+
 def has_kanji(s: str) -> bool:
     return bool(_HAS_KANJI.search(s))
 

@@ -54,7 +54,8 @@ fn is_kanji(c: char) -> bool {
     matches!(c, '\u{3005}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
 }
 
-fn is_kanji_or_kata(c: char) -> bool {
+/// 漢字かカタカナか（語の芯に入る字）。
+pub fn is_kanji_or_kata(c: char) -> bool {
     matches!(c, '\u{30A1}'..='\u{30FA}') || is_kanji(c)
 }
 

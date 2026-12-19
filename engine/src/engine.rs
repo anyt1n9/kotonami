@@ -29,9 +29,9 @@ use serde::Deserialize;
 use crate::analyze::Cls;
 #[cfg(feature = "sudachi")]
 use crate::analyze::{Analyzer, Unit};
-use crate::base::BaseModel;
+use crate::base::{BaseModel, Counts};
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, skeleton, stem, to_kata, word_key};
+use crate::text::{has_kanji, is_kanji_or_kata, skeleton, stem, to_kata, word_key};
 #[cfg(feature = "sudachi")]
 use crate::text::{last_chars, sentences};
 use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, NUM};
@@ -629,7 +629,7 @@ impl<'a> Scorer<'a> {
                 if let Some(c) = base.bi(prev_surface, r) {
                     update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_beta, self.p.base_cap_bi, "");
                 }
-                if let Some(c) = if prev2.is_empty() { None } else { base.tri(prev2, prev_surface, r) } {
+                if let Some(c) = if prev2.is_empty() { None } else { tri_backoff(base, prev2, prev_surface, r) } {
                     update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_tri, self.p.base_cap_tri, "");
                 }
             }
@@ -744,6 +744,17 @@ impl<'a> Scorer<'a> {
 
 /// 送りがなだけが違う候補（骨組みが同じ候補。受け付け・受付）どうしは、値 raw を確率 p の重みで平均したものにする。
 /// keyed：(候補の番号, 語の芯)。
+/// 助詞の前の内容語と助詞のあとの記録を探す。辞書の 1 語（お土産・朝から雨）は、基礎の記録（形態素解析の短い単位で
+/// 数えた）にないことがあるので、なければ漢字かカタカナで始まる後ろの部分（土産・雨）で、長いほうから探す。
+fn tri_backoff<'b>(base: &'b BaseModel, prev2: &str, prev: &str, r: &str) -> Option<Counts<'b>> {
+    base.tri(prev2, prev, r).or_else(|| {
+        prev2
+            .char_indices()
+            .skip(1)
+            .find_map(|(i, c)| if is_kanji_or_kata(c) { base.tri(&prev2[i..], prev, r) } else { None })
+    })
+}
+
 fn skeleton_avg(keyed: &[(usize, String)], raw: &[f64], p: &[f64]) -> Vec<f64> {
     let sk: Vec<String> = keyed.iter().map(|(_, k)| skeleton(k)).collect();
     (0..keyed.len())
@@ -1039,7 +1050,32 @@ impl<'a> Converter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::py_sum;
+    use super::{py_sum, tri_backoff};
+    use crate::analyze::Cls;
+    use crate::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
+    use crate::user_model::UserModel;
+
+    #[test]
+    fn particle_pair_backoff() {
+        let mut tri = TriCounts::new();
+        tri.add("土産", "を", "かい", "買い", Cls::V, 14);
+        tri.add("雨", "が", "ふる", "降る", Cls::V, 8);
+        tri.add("お土産", "を", "もらう", "貰う", Cls::V, 6);
+        let opt = TopicOpts { min_pair: 1, min_lr: 0.0, min_g2: 0.0, top: 1 };
+        let topic = TopicCounts::new().finish(|_| false, opt, 1);
+        let dir = std::env::temp_dir().join(format!("kotonami-backoff-test-{}", std::process::id()));
+        let p = dir.join("base.tsv");
+        BaseModel::write(&UserModel::new(), &tri, &topic, &p).unwrap();
+        let b = BaseModel::open(&p).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // 辞書の 1 語（お土産・朝から雨）は、漢字かカタカナで始まる後ろの部分で探す
+        assert_eq!(tri_backoff(&b, "お土産", "を", "かい").unwrap().get("買い", Cls::V), 14);
+        assert_eq!(tri_backoff(&b, "朝から雨", "が", "ふる").unwrap().get("降る", Cls::V), 8);
+        // そのままで見つかれば、そのまま
+        assert_eq!(tri_backoff(&b, "お土産", "を", "もらう").unwrap().get("貰う", Cls::V), 6);
+        assert!(tri_backoff(&b, "おみやげ", "を", "かい").is_none());
+        assert!(tri_backoff(&b, "土産", "が", "かい").is_none());
+    }
 
     #[test]
     fn compensated_sum() {

@@ -30,7 +30,7 @@ from typing import Optional
 
 import numpy as np
 
-from .analyze import Analyzer, has_kanji, sentences, skeleton, stem, word_key
+from .analyze import Analyzer, has_kanji, is_kanji_or_kata, sentences, skeleton, stem, word_key
 from .base import BaseModel
 from .dictionary import SystemDictionary
 from .user_model import BOS, NUM, UserModel
@@ -381,7 +381,7 @@ class _Scorer:
                 c = self.base.bi.get((prev_surface, r))
                 if c:
                     update(lambda s, cls: cnt(c, s, cls), self.p.base_beta, self.p.base_cap_bi, '')
-                c = self.base.tri.get((prev2, prev_surface, r)) if prev2 else None
+                c = tri_backoff(self.base.tri, prev2, prev_surface, r) if prev2 else None
                 if c:
                     update(lambda s, cls: cnt(c, s, cls), self.p.base_tri, self.p.base_cap_tri, '')
         if self.user:
@@ -449,6 +449,20 @@ class _Scorer:
                     final[r] -= T * (at + ab) + self.p.w_cache * ac
         ranked = sorted(final.items(), key=lambda kv: kv[1])
         return [Candidate(s, v, scored[s][1], '・'.join(why[s]), scored[s][2]) for s, v in ranked]
+
+
+def tri_backoff(tri, prev2: str, prev: str, r: str):
+    """助詞の前の内容語と助詞のあとの記録を探す。辞書の 1 語（お土産・朝から雨）は、基礎の記録（形態素解析の短い単位で
+    数えた）にないことがあるので、なければ漢字かカタカナで始まる後ろの部分（土産・雨）で、長いほうから探す。"""
+    c = tri.get((prev2, prev, r))
+    if c:
+        return c
+    for i in range(1, len(prev2)):
+        if is_kanji_or_kata(prev2[i]):
+            c = tri.get((prev2[i:], prev, r))
+            if c:
+                return c
+    return None
 
 
 def skeleton_avg(keyed: dict, raw: dict, p: dict) -> dict:
