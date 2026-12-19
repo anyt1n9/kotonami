@@ -364,6 +364,17 @@ impl<'a> Counts<'a> {
         self.recs.iter().filter(|r| self.m.str(r.s) == surface).map(|r| r.n).sum()
     }
 
+    /// 表記のいちばん多い分類（同数なら先に数えたもの。記録がなければ None）。
+    pub fn top_cls(&self, surface: &str) -> Option<Cls> {
+        let mut best: Option<(Cls, u32)> = None;
+        for r in self.recs.iter().filter(|r| self.m.str(r.s) == surface) {
+            if best.is_none_or(|b| r.n > b.1) {
+                best = Some((r.cls, r.n));
+            }
+        }
+        best.map(|b| b.0)
+    }
+
     /// (表記, 回数) を順に。
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, u32)> + '_ {
         let m: &'a BaseModel = self.m;

@@ -3,7 +3,9 @@
 1 段目：区切り方を決める
   読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
   （品詞どうし）が最小の道を選ぶ（ビタビ法）。ここではあなたの記録は「辞書にない語」と
-  「あなたがひらがなで書く語」を足すことにだけ使う。
+  「あなたがひらがなで書く語」を足すことと、よく使う内容語を少し上げることにだけ使う。
+  基礎の記録からは、一般の文章でよく続く語の組（内容語どうし・内容語＋助詞＋内容語）を少し上げる
+  （辞書の 1 語「古そう」より「雨が 降る｜そう」。_SegLm）。
 2 段目：区切った語ごとに候補を並べ直す
   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
   基礎の記録（一般の文章から学んだもの。弱く・回数に上限をつけて）、あなたの記録の順に更新する。
@@ -54,6 +56,11 @@ class Params:
     context_chars: int = 300   # 文脈として読む、カーソルの前の文字数
     seg_w: float = 300.0       # 1 段目：よく使う内容語を上げる強さ（× log(1+回数)）
     seg_cap: float = 1500.0    # 1 段目：上げる幅の上限
+    seg_base: float = 0.7      # 1 段目：一般の文章でよく続く語の組の対数比を、区切り方に効かせる強さ。0 なら使わない
+    seg_tri: float = 1.0       # 1 段目の組：助詞をはさんだ組（その前の語・助詞・今の語）に掛ける重み
+    seg_kappa: float = 50.0    # 1 段目の組：回数の少ない語を中立に寄せる強さ
+    seg_disc: float = 10.0     # 1 段目の組：組の回数から引く数（引いて残らなければ使わない）
+    seg_base_cap: float = 3.0  # 1 段目の組：対数比の上限（下限はその負）
     margin: float = 3000.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
     base_beta: float = 50.0    # 基礎の直前の語：同上
@@ -454,15 +461,98 @@ class _Scorer:
 def tri_backoff(tri, prev2: str, prev: str, r: str):
     """助詞の前の内容語と助詞のあとの記録を探す。辞書の 1 語（お土産・朝から雨）は、基礎の記録（形態素解析の短い単位で
     数えた）にないことがあるので、なければ漢字かカタカナで始まる後ろの部分（土産・雨）で、長いほうから探す。"""
+    hit = tri_backoff_at(tri, prev2, prev, r)
+    return hit[1] if hit else None
+
+
+def tri_backoff_at(tri, prev2: str, prev: str, r: str):
+    """tri_backoff と同じ。見つかった、その前の語（後ろの部分のこともある）も (語, 記録) で返す。"""
     c = tri.get((prev2, prev, r))
     if c:
-        return c
+        return prev2, c
     for i in range(1, len(prev2)):
         if is_kanji_or_kata(prev2[i]):
             c = tri.get((prev2[i:], prev, r))
             if c:
-                return c
+                return prev2[i:], c
     return None
+
+
+def top_cls(recs, surface: str) -> Optional[str]:
+    """記録の中で表記のいちばん多い分類（同数なら先に数えたもの。なければ None）。"""
+    best = None
+    for s, c, n in recs:
+        if s == surface and (best is None or n > best[1]):
+            best = (c, n)
+    return best[0] if best else None
+
+
+class _SegLm:
+    """1 段目の語の組：一般の文章でよく続く語の組を、道のコストから引く（区切り方を直す。例：朝から雨が降る の 降る｜そう）。
+
+    今の節の語 c が内容語のときだけ見る（どちらも内容語の組と、前の語 p が助詞の組）。機能語どうしの組（上に・して）は
+    辞書の品詞のつながりがもう見ているので、足すと短い語に細かく割る道が上がりすぎる。
+    - p が内容語：log( P(c | p) / P(c) )。P(c | p) = (p のあとに c が出た回数 − d + κ P(c)) / (p の回数 + κ)
+    - p が助詞：その前の節の語 p2（p に着くいちばん良い道の 1 つ前）とで、log( P(c | p2 p) / P(c | p) ) × seg_tri。
+      P(c | p2 p) = (p2 p のあとに c が出た回数 − d + κ P(c | p)) / (p2 のあとに p が出た回数 + κ)
+    d は seg_disc。回数から d を引いて残らない組と、記録のない組は中立の 0。それぞれ ±seg_base_cap まで。
+    内容語・助詞かは、一般の文章でその読み・表記がいちばん多く使われた品詞で決める（辞書には名詞の「の」もあるので）。
+    """
+
+    def __init__(self, base: BaseModel, p: Params, sys_cls, rd: list, sf: list, lid: list) -> None:
+        self.base = base
+        self.w = p.seg_base * p.temp
+        self.w_tri, self.kappa, self.disc, self.cap = p.seg_tri, p.seg_kappa, p.seg_disc, p.seg_base_cap
+        self.total = base.total
+        self.rd, self.sf = rd, sf
+        unis = [base.uni.get(r) for r in rd]
+        self.n_prev = [base.freq.get(s, 0) for s in sf]
+        self.n_cur = [BaseModel.count_any(u, s) if u else 0 for u, s in zip(unis, sf)]
+        # 記録がなければ辞書の品詞（左 ID から）
+        self.cls = []
+        for u, s, l_ in zip(unis, sf, lid):
+            t = top_cls(u, s) if u else None
+            self.cls.append(t if t is not None else sys_cls[l_])
+
+    def adds(self, ends: list, starts: list, back) -> list:
+        """位置 i で始まる節（starts）ごとの、i で終わる節（ends の何番目か）からの道のコストの足し分 (ends の番号, starts の番号, 値)。"""
+        b, k, d, cap = self.base, self.kappa, self.disc, self.cap
+        sf, rd, cls = self.sf, self.rd, self.cls
+        prevs = [(pi, p) for pi, p in enumerate(ends)
+                 if self.n_prev[p] and (cls[p] in CONTENT_CLASSES or cls[p] == 'P')]
+        out = []
+        for ci, c in enumerate(starts):
+            nc = self.n_cur[c]
+            if not nc or cls[c] not in CONTENT_CLASSES:
+                continue
+            rc, scur = rd[c], sf[c]
+            pc = nc / self.total
+            for pi, p in prevs:
+                sp = sf[p]
+                recs = b.bi.get((sp, rc))
+                npc = BaseModel.count_any(recs, scur) if recs else 0
+                if npc <= d:
+                    continue
+                pcp = (npc - d + k * pc) / (self.n_prev[p] + k)
+                if cls[p] in CONTENT_CLASSES:
+                    lr = max(-cap, min(cap, math.log(pcp / pc)))
+                else:
+                    p2 = int(back[p])
+                    if p2 == 0 or self.w_tri == 0.0:
+                        continue
+                    hit = tri_backoff_at(b.tri, sf[p2], sp, rc)
+                    if not hit:
+                        continue
+                    s2, t = hit
+                    n3 = BaseModel.count_any(t, scur)
+                    if n3 <= d:
+                        continue
+                    recs2 = b.bi.get((s2, rd[p]))
+                    n2p = BaseModel.count_any(recs2, sp) if recs2 else 0
+                    lr = self.w_tri * max(-cap, min(cap, math.log((n3 - d + k * pcp) / (n2p + k) / pcp)))
+                if lr != 0.0:
+                    out.append((pi, ci, -self.w * lr))
+        return out
 
 
 def skeleton_avg(keyed: dict, raw: dict, p: dict) -> dict:
@@ -490,7 +580,7 @@ class Converter:
                 prev: str = BOS) -> list[Segment]:
         """prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model.prev_marker）。"""
         sc = _Scorer(self, ctx)
-        path, rd, lid = self._segment(sc, reading)
+        path, rd, lid = self._segment(sc, reading, prev)
         # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         # 話題の手がかりにする（その区切り自身の語は入れない）
         # 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
@@ -520,25 +610,29 @@ class Converter:
                         for sg in segs]
         return segs
 
-    def _segment(self, sc: _Scorer, reading: str):
+    def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS):
         """1 段目：辞書のコストで区切り方を決める（ビタビ法）。"""
         n = len(reading)
         conn = self.sys.conn
-        rd, lid, rid, cost, end = [''], [0], [0], [0.0], [0]   # 0 番は文頭
+        rd, sf, lid, rid, cost, end = [''], [prev_word], [0], [0], [0.0], [0]   # 0 番は文頭
         starts: list[list[int]] = [[] for _ in range(n)]
         for i in range(n):
             has1 = False
             for j in range(i + 1, min(n, i + self.sys.max_key_len) + 1):
                 r = reading[i:j]
-                for _, l_, r_, c_ in sc.lattice_entries(r):
+                for s_, l_, r_, c_ in sc.lattice_entries(r):
                     starts[i].append(len(rd))
-                    rd.append(r); lid.append(l_); rid.append(r_); cost.append(c_); end.append(j)
+                    rd.append(r); sf.append(s_); lid.append(l_); rid.append(r_); cost.append(c_); end.append(j)
                     has1 = has1 or j == i + 1
             if not has1:  # 辞書にない 1 文字は、そのまま残す道を用意する
                 nid = self.sys.noun_id
                 starts[i].append(len(rd))
-                rd.append(reading[i]); lid.append(nid); rid.append(nid); cost.append(10000.0); end.append(i + 1)
+                rd.append(reading[i]); sf.append(reading[i]); lid.append(nid); rid.append(nid); cost.append(10000.0)
+                end.append(i + 1)
 
+        lm = None
+        if sc.base is not None and self.params.seg_base and sc.base.total > 0:
+            lm = _SegLm(sc.base, self.params, self.sys.cls, rd, sf, lid)
         lid_a, rid_a, cost_a = np.array(lid), np.array(rid), np.array(cost)
         total = np.full(len(rd), np.inf); total[0] = 0.0
         back = np.zeros(len(rd), dtype=np.int64)
@@ -550,6 +644,13 @@ class Converter:
                 continue
             pa, ca = np.array(prev), np.array(cur)
             M = total[pa][:, None] + conn[rid_a[pa]][:, lid_a[ca]]
+            if lm is not None:
+                adds = lm.adds(prev, cur, back)
+                if adds:
+                    L = np.zeros(M.shape)
+                    for pi, ci, v in adds:
+                        L[pi, ci] = v
+                    M = M + L
             bi = M.argmin(axis=0)
             total[ca] = M[bi, np.arange(len(cur))] + cost_a[ca]
             back[ca] = pa[bi]

@@ -4,6 +4,8 @@
 //!   読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
 //!   （品詞どうし）が最小の道を選ぶ（ビタビ法）。ここではあなたの記録は「辞書にない語」と
 //!   「あなたがひらがなで書く語」を足すことと、よく使う内容語を少し上げることにだけ使う。
+//!   基礎の記録からは、一般の文章でよく続く語の組（内容語どうし・内容語＋助詞＋内容語）を少し上げる
+//!   （辞書の 1 語「古そう」より「雨が 降る｜そう」。SegLm）。
 //! 2 段目：区切った語ごとに候補を並べ直す
 //!   前後の語とのつながりを含めたコストから、その位置での候補の確率 P0 を出し、
 //!   基礎の記録（一般の文章から学んだもの。base.rs）で少し直してから、あなたの記録で順に更新する。
@@ -89,6 +91,17 @@ pub struct Params {
     pub seg_w: f64,
     /// 1 段目：上げる幅の上限
     pub seg_cap: f64,
+    /// 1 段目：一般の文章でよく続く語の組（内容語どうし・内容語＋助詞＋内容語）の対数比を、区切り方に効かせる強さ。
+    /// 0 なら使わない
+    pub seg_base: f64,
+    /// 1 段目の組：助詞をはさんだ組（その前の語・助詞・今の語）に掛ける重み
+    pub seg_tri: f64,
+    /// 1 段目の組：回数の少ない語を中立に寄せる強さ
+    pub seg_kappa: f64,
+    /// 1 段目の組：組の回数から引く数（少ない回数の組を効かせすぎないように。引いて残らなければ使わない）
+    pub seg_disc: f64,
+    /// 1 段目の組：対数比の上限（下限はその負）
+    pub seg_base_cap: f64,
     /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     pub margin: f64,
     /// 基礎（一般の文章から学んだ記録）：頻度をどれだけ信じないか（大きいほど辞書寄り）
@@ -139,6 +152,11 @@ impl Default for Params {
             context_chars: 300,
             seg_w: 300.0,
             seg_cap: 1500.0,
+            seg_base: 0.7,
+            seg_tri: 1.0,
+            seg_kappa: 50.0,
+            seg_disc: 10.0,
+            seg_base_cap: 3.0,
             margin: 3000.0,
             base_alpha: 200.0,
             base_beta: 50.0,
@@ -742,19 +760,165 @@ impl<'a> Scorer<'a> {
     }
 }
 
-/// 送りがなだけが違う候補（骨組みが同じ候補。受け付け・受付）どうしは、値 raw を確率 p の重みで平均したものにする。
-/// keyed：(候補の番号, 語の芯)。
+/// 1 段目の語の組：一般の文章でよく続く語の組を、道のコストから引く（区切り方を直す。例：朝から雨が降る の 降る｜そう）。
+///
+/// 今の節の語 c が内容語のときだけ見る（どちらも内容語の組と、前の語 p が助詞の組）。機能語どうしの組（上に・して）は
+/// 辞書の品詞のつながりがもう見ているので、足すと短い語に細かく割る道が上がりすぎる。
+/// - p が内容語：log( P(c | p) / P(c) )。P(c | p) = (p のあとに c が出た回数 − d + κ P(c)) / (p の回数 + κ)
+/// - p が助詞：その前の節の語 p2（p に着くいちばん良い道の 1 つ前）とで、log( P(c | p2 p) / P(c | p) ) × seg_tri。
+///   P(c | p2 p) = (p2 p のあとに c が出た回数 − d + κ P(c | p)) / (p2 のあとに p が出た回数 + κ)
+///
+/// d は seg_disc。回数から d を引いて残らない組と、記録のない組は中立の 0。それぞれ ±seg_base_cap まで。
+/// 内容語・助詞かは、一般の文章でその読み・表記がいちばん多く使われた品詞で決める（辞書には名詞の「の」もあるので）。
+struct SegLm<'b> {
+    base: &'b BaseModel,
+    /// 強さ（× temp）
+    w: f64,
+    w_tri: f64,
+    kappa: f64,
+    disc: f64,
+    cap: f64,
+    total: f64,
+    /// 節ごと：読み・前の語としての回数（表記の回数）・今の語としての回数（その読みでの回数）・品詞の分類
+    reads: Vec<String>,
+    n_prev: Vec<u32>,
+    n_cur: Vec<u32>,
+    cls: Vec<Cls>,
+}
+
+impl<'b> SegLm<'b> {
+    /// sys_cls：辞書の ID ごとの品詞の分類。
+    fn new(
+        base: Option<&'b BaseModel>,
+        p: &Params,
+        sys_cls: &[Cls],
+        reading: &str,
+        chars: &[usize],
+        nodes: &[Node],
+    ) -> Option<SegLm<'b>> {
+        let base = base.filter(|b| p.seg_base != 0.0 && b.total_count() > 0)?;
+        let n = nodes.len();
+        let (mut reads, mut n_prev, mut n_cur, mut cls) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        // 同じ読みの節は続いて並ぶので、読みの記録は読みが変わったときだけ引く
+        let mut span = (usize::MAX, usize::MAX);
+        let mut uni: Option<Counts<'b>> = None;
+        let mut read = String::new();
+        for nd in nodes {
+            if (nd.start, nd.end) != span {
+                span = (nd.start, nd.end);
+                read = reading[chars[nd.start]..chars[nd.end]].to_string();
+                uni = base.uni(&read);
+            }
+            // 記録がなければ辞書の品詞（左 ID から）
+            let c = uni.as_ref().and_then(|u| u.top_cls(&nd.surface)).unwrap_or(sys_cls[nd.lid as usize]);
+            let content = c.is_content();
+            n_prev.push(if content || c == Cls::P { base.surface_count(&nd.surface) } else { 0 });
+            n_cur.push(if content { uni.as_ref().map_or(0, |u| u.get_any(&nd.surface)) } else { 0 });
+            reads.push(read.clone());
+            cls.push(c);
+        }
+        Some(SegLm {
+            base,
+            w: p.seg_base * p.temp,
+            w_tri: p.seg_tri,
+            kappa: p.seg_kappa,
+            disc: p.seg_disc,
+            cap: p.seg_base_cap,
+            total: base.total_count() as f64,
+            reads,
+            n_prev,
+            n_cur,
+            cls,
+        })
+    }
+
+    /// 位置 i で始まる節（starts）ごとに、i で終わる節（ends の何番目か）からの道のコストの足し分。0 のものは入れない。
+    fn adds(&self, ends: &[usize], starts: &[usize], nodes: &[Node], back: &[usize]) -> Vec<Vec<(usize, f64)>> {
+        let (k, d, cap) = (self.kappa, self.disc, self.cap);
+        // 前の節を表記ごとにまとめる（出てきた順。数えた回数がない語・内容語でも助詞でもない語は除く）
+        let mut groups: IndexMap<&str, Vec<usize>> = IndexMap::new();
+        for (pi, &p) in ends.iter().enumerate() {
+            if self.n_prev[p] != 0 {
+                groups.entry(nodes[p].surface.as_str()).or_default().push(pi);
+            }
+        }
+        let mut out = vec![Vec::new(); starts.len()];
+        if groups.is_empty() {
+            return out;
+        }
+        // 今の節は読みごとに続いて並ぶ。読みごとに、今の語が内容語の節だけ
+        let mut ci0 = 0;
+        while ci0 < starts.len() {
+            let end = nodes[starts[ci0]].end;
+            let ci1 = ci0 + starts[ci0..].iter().take_while(|&&c| nodes[c].end == end).count();
+            let cur: Vec<usize> = (ci0..ci1).filter(|&ci| self.n_cur[starts[ci]] != 0).collect();
+            ci0 = ci1;
+            if cur.is_empty() {
+                continue;
+            }
+            let rc = self.reads[starts[cur[0]]].as_str();
+            for (sp, pis) in &groups {
+                let Some(counts) = self.base.bi(sp, rc) else { continue };
+                let np = self.n_prev[ends[pis[0]]] as f64;
+                for &ci in &cur {
+                    let c = starts[ci];
+                    let scur = nodes[c].surface.as_str();
+                    let npc = counts.get_any(scur) as f64;
+                    if npc <= d {
+                        continue;
+                    }
+                    let pc = self.n_cur[c] as f64 / self.total;
+                    let pcp = (npc - d + k * pc) / (np + k);
+                    for &pi in pis {
+                        let p = ends[pi];
+                        let lr = if self.cls[p].is_content() {
+                            (pcp / pc).ln().clamp(-cap, cap)
+                        } else {
+                            let p2 = back[p];
+                            if p2 == 0 || self.w_tri == 0.0 {
+                                continue;
+                            }
+                            let Some((s2, t)) = tri_backoff_at(self.base, &nodes[p2].surface, sp, rc) else { continue };
+                            let n3 = t.get_any(scur) as f64;
+                            if n3 <= d {
+                                continue;
+                            }
+                            let n2p = self.base.bi(s2, &self.reads[p]).map_or(0, |x| x.get_any(sp)) as f64;
+                            self.w_tri * ((n3 - d + k * pcp) / (n2p + k) / pcp).ln().clamp(-cap, cap)
+                        };
+                        if lr != 0.0 {
+                            out[ci].push((pi, -self.w * lr));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// 助詞の前の内容語と助詞のあとの記録を探す。辞書の 1 語（お土産・朝から雨）は、基礎の記録（形態素解析の短い単位で
 /// 数えた）にないことがあるので、なければ漢字かカタカナで始まる後ろの部分（土産・雨）で、長いほうから探す。
 fn tri_backoff<'b>(base: &'b BaseModel, prev2: &str, prev: &str, r: &str) -> Option<Counts<'b>> {
-    base.tri(prev2, prev, r).or_else(|| {
-        prev2
-            .char_indices()
-            .skip(1)
-            .find_map(|(i, c)| if is_kanji_or_kata(c) { base.tri(&prev2[i..], prev, r) } else { None })
+    tri_backoff_at(base, prev2, prev, r).map(|x| x.1)
+}
+
+/// tri_backoff と同じ。見つかった、その前の語（後ろの部分のこともある）も返す。
+fn tri_backoff_at<'b, 's>(base: &'b BaseModel, prev2: &'s str, prev: &str, r: &str) -> Option<(&'s str, Counts<'b>)> {
+    base.tri(prev2, prev, r).map(|t| (prev2, t)).or_else(|| {
+        prev2.char_indices().skip(1).find_map(|(i, c)| {
+            if is_kanji_or_kata(c) {
+                base.tri(&prev2[i..], prev, r).map(|t| (&prev2[i..], t))
+            } else {
+                None
+            }
+        })
     })
 }
 
+/// 送りがなだけが違う候補（骨組みが同じ候補。受け付け・受付）どうしは、値 raw を確率 p の重みで平均したものにする。
+/// keyed：(候補の番号, 語の芯)。
 fn skeleton_avg(keyed: &[(usize, String)], raw: &[f64], p: &[f64]) -> Vec<f64> {
     let sk: Vec<String> = keyed.iter().map(|(_, k)| skeleton(k)).collect();
     (0..keyed.len())
@@ -777,6 +941,7 @@ struct Node {
     lid: u16,
     rid: u16,
     cost: f64,
+    surface: String,
 }
 
 pub struct Converter<'a> {
@@ -805,7 +970,7 @@ impl<'a> Converter<'a> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
         let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
-        let (path, nodes) = self.segment(&mut sc, reading, &chars);
+        let (path, nodes) = self.segment(&mut sc, reading, &chars, prev);
         let mut segs = Vec::with_capacity(path.len());
         // 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         // 話題の手がかりにする（その区切り自身の語は入れない。1 回目の答えを自分で強めないように）
@@ -862,9 +1027,9 @@ impl<'a> Converter<'a> {
     }
 
     /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
-    fn segment(&self, sc: &mut Scorer<'_>, reading: &str, chars: &[usize]) -> (Vec<usize>, Vec<Node>) {
+    fn segment(&self, sc: &mut Scorer<'_>, reading: &str, chars: &[usize], prev: &str) -> (Vec<usize>, Vec<Node>) {
         let n = chars.len() - 1;
-        let mut nodes = vec![Node { start: 0, end: 0, lid: 0, rid: 0, cost: 0.0 }]; // 0 番は文頭
+        let mut nodes = vec![Node { start: 0, end: 0, lid: 0, rid: 0, cost: 0.0, surface: prev.to_string() }]; // 0 番は文頭
         let mut starts: Vec<Vec<usize>> = vec![Vec::new(); n];
         for i in 0..n {
             let mut has1 = false;
@@ -872,7 +1037,14 @@ impl<'a> Converter<'a> {
                 let r = &reading[chars[i]..chars[j]];
                 for e in sc.lattice_entries(r) {
                     starts[i].push(nodes.len());
-                    nodes.push(Node { start: i, end: j, lid: e.lid, rid: e.rid, cost: e.cost });
+                    nodes.push(Node {
+                        start: i,
+                        end: j,
+                        lid: e.lid,
+                        rid: e.rid,
+                        cost: e.cost,
+                        surface: e.surface.to_string(),
+                    });
                     has1 = has1 || j == i + 1;
                 }
             }
@@ -880,7 +1052,8 @@ impl<'a> Converter<'a> {
                 // 辞書にない 1 文字は、そのまま残す道を用意する
                 let nid = self.sys.noun_id;
                 starts[i].push(nodes.len());
-                nodes.push(Node { start: i, end: i + 1, lid: nid, rid: nid, cost: 10000.0 });
+                let surface = reading[chars[i]..chars[i + 1]].to_string();
+                nodes.push(Node { start: i, end: i + 1, lid: nid, rid: nid, cost: 10000.0, surface });
             }
         }
 
@@ -889,17 +1062,27 @@ impl<'a> Converter<'a> {
         let mut back = vec![0usize; nodes.len()];
         let mut ends: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         ends[0].push(0);
+        let lm = SegLm::new(sc.base, &self.params, &self.sys.cls, reading, chars, &nodes);
+        let mut extra: Vec<f64> = Vec::new();
         for i in 0..n {
             if ends[i].is_empty() || starts[i].is_empty() {
                 continue;
             }
-            for &c in &starts[i] {
+            let adds = lm.as_ref().map(|lm| lm.adds(&ends[i], &starts[i], &nodes, &back));
+            extra.clear();
+            extra.resize(ends[i].len(), 0.0);
+            for (ci, &c) in starts[i].iter().enumerate() {
                 let lid = nodes[c].lid;
+                if let Some(a) = &adds {
+                    for &(pi, v) in &a[ci] {
+                        extra[pi] = v;
+                    }
+                }
                 // いちばん小さい道（同点なら先の節。numpy の argmin と同じ）
                 let mut best_p = ends[i][0];
-                let mut best = total[best_p] + self.sys.conn(nodes[best_p].rid, lid) as f64;
-                for &p in &ends[i][1..] {
-                    let v = total[p] + self.sys.conn(nodes[p].rid, lid) as f64;
+                let mut best = total[best_p] + self.sys.conn(nodes[best_p].rid, lid) as f64 + extra[0];
+                for (pi, &p) in ends[i].iter().enumerate().skip(1) {
+                    let v = total[p] + self.sys.conn(nodes[p].rid, lid) as f64 + extra[pi];
                     if v < best {
                         best = v;
                         best_p = p;
@@ -907,6 +1090,11 @@ impl<'a> Converter<'a> {
                 }
                 total[c] = best + nodes[c].cost;
                 back[c] = best_p;
+                if let Some(a) = &adds {
+                    for &(pi, _) in &a[ci] {
+                        extra[pi] = 0.0;
+                    }
+                }
             }
             for &c in &starts[i] {
                 ends[nodes[c].end].push(c);
@@ -1050,10 +1238,10 @@ impl<'a> Converter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{py_sum, tri_backoff};
+    use super::{py_sum, tri_backoff, Node, Params, SegLm};
     use crate::analyze::Cls;
     use crate::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
-    use crate::user_model::UserModel;
+    use crate::user_model::{Pair, SurfCls, UserModel};
 
     #[test]
     fn particle_pair_backoff() {
@@ -1075,6 +1263,57 @@ mod tests {
         assert_eq!(tri_backoff(&b, "お土産", "を", "もらう").unwrap().get("貰う", Cls::V), 6);
         assert!(tri_backoff(&b, "おみやげ", "を", "かい").is_none());
         assert!(tri_backoff(&b, "土産", "が", "かい").is_none());
+    }
+
+    #[test]
+    fn segment_word_pairs() {
+        // 一般の文章：雨 が のあとの ふる は 降る（振る は助詞のあとだけなら同じ回数）
+        let mut m = UserModel::new();
+        let mut put = |r: &str, s: &str, cls: Cls, n: u32| {
+            m.uni.entry(r.to_string()).or_default().insert(SurfCls(s.to_string(), cls), n);
+        };
+        put("あめ", "雨", Cls::N, 1000);
+        put("が", "が", Cls::P, 100000);
+        put("ふる", "降る", Cls::V, 500);
+        put("ふる", "振る", Cls::V, 500);
+        let mut pair = |a: &str, r: &str, s: &str, cls: Cls, n: u32| {
+            m.bi.entry(Pair(a.to_string(), r.to_string())).or_default().insert(SurfCls(s.to_string(), cls), n);
+        };
+        pair("雨", "が", "が", Cls::P, 800);
+        pair("が", "ふる", "降る", Cls::V, 300);
+        pair("が", "ふる", "振る", Cls::V, 300);
+        let mut tri = TriCounts::new();
+        tri.add("雨", "が", "ふる", "降る", Cls::V, 200);
+        tri.add("雨", "が", "ふる", "振る", Cls::V, 8); // 引く数（10）より少ない組は使わない
+        let opt = TopicOpts { min_pair: 1, min_lr: 0.0, min_g2: 0.0, top: 1 };
+        let topic = TopicCounts::new().finish(|_| false, opt, 1);
+        let dir = std::env::temp_dir().join(format!("kotonami-seglm-test-{}", std::process::id()));
+        let path = dir.join("base.tsv");
+        BaseModel::write(&m, &tri, &topic, &path).unwrap();
+        let b = BaseModel::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let reading = "あめがふる";
+        let chars: Vec<usize> = reading.char_indices().map(|(i, _)| i).chain([reading.len()]).collect();
+        let node = |start, end, s: &str| Node { start, end, lid: 0, rid: 0, cost: 0.0, surface: s.to_string() };
+        let nodes =
+            vec![node(0, 0, "<BOS>"), node(0, 2, "雨"), node(2, 3, "が"), node(3, 5, "降る"), node(3, 5, "振る")];
+        let back = vec![0, 0, 1, 0, 0];
+        let p = Params::default();
+        let lm = SegLm::new(Some(&b), &p, &[Cls::OTHER], reading, &chars, &nodes).unwrap();
+        assert_eq!(lm.cls, vec![Cls::OTHER, Cls::N, Cls::P, Cls::V, Cls::V]);
+        let adds = lm.adds(&[2], &[3, 4], &nodes, &back);
+        // 降る：雨 が のあとに多い（対数比 ln((200 − 10 + κ P(降る|が)) / (800 + κ) / P(降る|が)) を上限 3 で）
+        let total: f64 = 102000.0;
+        let pcp = (300.0 - 10.0 + 50.0 * (500.0 / total)) / (100000.0 + 50.0);
+        let lr = ((200.0 - 10.0 + 50.0 * pcp) / (800.0 + 50.0) / pcp).ln().clamp(-3.0, 3.0);
+        assert_eq!(adds[0], vec![(0, -0.7 * 500.0 * lr)]);
+        assert!(adds[0][0].1 < 0.0);
+        // 振る：雨 が のあとの回数が少ないので中立
+        assert!(adds[1].is_empty());
+        // 強さ 0 なら使わない
+        let off = Params { seg_base: 0.0, ..Params::default() };
+        assert!(SegLm::new(Some(&b), &off, &[Cls::OTHER], reading, &chars, &nodes).is_none());
     }
 
     #[test]
