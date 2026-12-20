@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::analyze::{Analyzer, Unit};
 use crate::analyze::{Cls, Token};
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, is_digit, is_hiragana, stem, typing_reading, word_key};
+use crate::text::{has_kanji, is_digit, is_hiragana, is_space, stem, typing_reading, word_key};
 #[cfg(feature = "sudachi")]
 use crate::text::{sentences, splitlines};
 
@@ -35,6 +35,11 @@ use crate::text::{sentences, splitlines};
 pub const BOS: &str = "<BOS>";
 /// 数字のあと（直前の語の印）。
 pub const NUM: &str = "<NUM>";
+/// 文の途中（直前が語・閉じ括弧・読点など。直前の語の印）。記録を引くときは <BOS> と同じに扱い、
+/// 文の頭でだけ効かせること（文の頭の助詞を減点する）には使わない。
+pub const MID: &str = "<MID>";
+/// このあとが文の頭になる文字（改行・文の終わり・開き括弧）。
+const STARTS_AFTER: &str = "。．.！？!?「『（(【［[〈《〔｛{“‘";
 
 /// (表記, 品詞の分類)。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -99,12 +104,15 @@ pub fn is_number(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| is_digit(c) || matches!(c, ',' | '.' | '，' | '．'))
 }
 
-/// カーソルの直前の文字から、直前の語の印を決める（数字なら <NUM>、それ以外は <BOS>）。
+/// カーソルの直前の文字から、直前の語の印を決める
+/// （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、それ以外は <MID>）。
 pub fn prev_marker(text_before: &str) -> &'static str {
     let t = text_before.trim_end_matches([' ', '\u{3000}']);
     match t.chars().last() {
+        None => BOS,
         Some(c) if is_digit(c) => NUM,
-        _ => BOS,
+        Some(c) if is_space(c) || STARTS_AFTER.contains(c) => BOS,
+        Some(_) => MID,
     }
 }
 
@@ -549,9 +557,14 @@ mod tests {
     #[test]
     fn markers() {
         assert_eq!(prev_marker("価格は 1200"), NUM);
-        assert_eq!(prev_marker("２０２６年"), BOS);
+        assert_eq!(prev_marker("２０２６年"), MID);
         assert_eq!(prev_marker("全部で３　"), NUM);
         assert_eq!(prev_marker(""), BOS);
+        assert_eq!(prev_marker("晴れた。"), BOS);
+        assert_eq!(prev_marker("一行目\n"), BOS);
+        assert_eq!(prev_marker("「"), BOS);
+        assert_eq!(prev_marker("「本」"), MID);
+        assert_eq!(prev_marker("Python "), MID);
         assert!(is_number("1,200.5") && !is_number("") && !is_number("12a"));
     }
 

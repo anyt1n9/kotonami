@@ -36,7 +36,7 @@ use crate::dictionary::SystemDictionary;
 use crate::text::{has_kanji, is_kanji_or_kata, skeleton, stem, to_kata, word_key};
 #[cfg(feature = "sudachi")]
 use crate::text::{last_chars, sentences};
-use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, NUM};
+use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, MID, NUM};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -102,6 +102,8 @@ pub struct Params {
     pub seg_disc: f64,
     /// 1 段目の組：対数比の上限（下限はその負）
     pub seg_base_cap: f64,
+    /// 1 段目：文の頭（直前の語の印が <BOS>）で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
+    pub seg_start: f64,
     /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     pub margin: f64,
     /// 基礎（一般の文章から学んだ記録）：頻度をどれだけ信じないか（大きいほど辞書寄り）
@@ -157,6 +159,7 @@ impl Default for Params {
             seg_kappa: 50.0,
             seg_disc: 10.0,
             seg_base_cap: 3.0,
+            seg_start: 2000.0,
             margin: 3000.0,
             base_alpha: 200.0,
             base_beta: 50.0,
@@ -760,6 +763,16 @@ impl<'a> Scorer<'a> {
     }
 }
 
+/// 直前の語の印から、記録を引くときの印と「文の頭か」を出す（<MID> は記録では <BOS> と同じに扱う。
+/// 直前の語がわからないことは同じなので。ただし文の頭ではない）。
+fn split_prev(prev: &str) -> (&str, bool) {
+    if prev == MID {
+        (BOS, false)
+    } else {
+        (prev, prev == BOS)
+    }
+}
+
 /// 1 段目の語の組：一般の文章でよく続く語の組を、道のコストから引く（区切り方を直す。例：朝から雨が降る の 降る｜そう）。
 ///
 /// 今の節の語 c が内容語のときだけ見る（どちらも内容語の組と、前の語 p が助詞の組）。機能語どうしの組（上に・して）は
@@ -770,6 +783,8 @@ impl<'a> Scorer<'a> {
 ///
 /// d は seg_disc。回数から d を引いて残らない組と、記録のない組は中立の 0。それぞれ ±seg_base_cap まで。
 /// 内容語・助詞かは、一般の文章でその読み・表記がいちばん多く使われた品詞で決める（辞書には名詞の「の」もあるので）。
+/// あなたの記録にその読みの語がある節は、今の語として見ない（そこはあなたの使い方の分＝seg_w に任せる。
+/// 一般の文章の組で、あなたがいつも書く区切り方を崩さないように）。
 struct SegLm<'b> {
     base: &'b BaseModel,
     /// 強さ（× temp）
@@ -790,6 +805,7 @@ impl<'b> SegLm<'b> {
     /// sys_cls：辞書の ID ごとの品詞の分類。
     fn new(
         base: Option<&'b BaseModel>,
+        user: Option<&UserModel>,
         p: &Params,
         sys_cls: &[Cls],
         reading: &str,
@@ -804,17 +820,19 @@ impl<'b> SegLm<'b> {
         let mut span = (usize::MAX, usize::MAX);
         let mut uni: Option<Counts<'b>> = None;
         let mut read = String::new();
+        let mut mine = false;
         for nd in nodes {
             if (nd.start, nd.end) != span {
                 span = (nd.start, nd.end);
                 read = reading[chars[nd.start]..chars[nd.end]].to_string();
                 uni = base.uni(&read);
+                mine = user.is_some_and(|u| u.uni.get(read.as_str()).is_some_and(|x| !x.is_empty()));
             }
             // 記録がなければ辞書の品詞（左 ID から）
             let c = uni.as_ref().and_then(|u| u.top_cls(&nd.surface)).unwrap_or(sys_cls[nd.lid as usize]);
             let content = c.is_content();
             n_prev.push(if content || c == Cls::P { base.surface_count(&nd.surface) } else { 0 });
-            n_cur.push(if content { uni.as_ref().map_or(0, |u| u.get_any(&nd.surface)) } else { 0 });
+            n_cur.push(if content && !mine { uni.as_ref().map_or(0, |u| u.get_any(&nd.surface)) } else { 0 });
             reads.push(read.clone());
             cls.push(c);
         }
@@ -965,12 +983,14 @@ impl<'a> Converter<'a> {
 
     // ---- 変換 ---------------------------------------------------------
 
-    /// 読みを変換する。prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model::prev_marker）。
+    /// 読みを変換する。prev：直前の語の印（user_model::prev_marker。文の頭なら <BOS>、数字のあとなら <NUM>、
+    /// 文の途中なら <MID>）。
     pub fn convert(&self, reading: &str, ctx: Option<&Context>, n_candidates: usize, prev: &str) -> Vec<Segment> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
         let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
-        let (path, nodes) = self.segment(&mut sc, reading, &chars, prev);
+        let (prev, start) = split_prev(prev);
+        let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
         let mut segs = Vec::with_capacity(path.len());
         // 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         // 話題の手がかりにする（その区切り自身の語は入れない。1 回目の答えを自分で強めないように）
@@ -1027,7 +1047,15 @@ impl<'a> Converter<'a> {
     }
 
     /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
-    fn segment(&self, sc: &mut Scorer<'_>, reading: &str, chars: &[usize], prev: &str) -> (Vec<usize>, Vec<Node>) {
+    /// start：読みが文の頭から始まるか（split_prev）。
+    fn segment(
+        &self,
+        sc: &mut Scorer<'_>,
+        reading: &str,
+        chars: &[usize],
+        prev: &str,
+        start: bool,
+    ) -> (Vec<usize>, Vec<Node>) {
         let n = chars.len() - 1;
         let mut nodes = vec![Node { start: 0, end: 0, lid: 0, rid: 0, cost: 0.0, surface: prev.to_string() }]; // 0 番は文頭
         let mut starts: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1062,7 +1090,7 @@ impl<'a> Converter<'a> {
         let mut back = vec![0usize; nodes.len()];
         let mut ends: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         ends[0].push(0);
-        let lm = SegLm::new(sc.base, &self.params, &self.sys.cls, reading, chars, &nodes);
+        let lm = SegLm::new(sc.base, sc.user, &self.params, &self.sys.cls, reading, chars, &nodes);
         let mut extra: Vec<f64> = Vec::new();
         for i in 0..n {
             if ends[i].is_empty() || starts[i].is_empty() {
@@ -1089,6 +1117,10 @@ impl<'a> Converter<'a> {
                     }
                 }
                 total[c] = best + nodes[c].cost;
+                // 文の頭の助詞・助動詞（文の頭から始まる節は、前が文頭の 0 番だけ）
+                if i == 0 && start && matches!(self.sys.cls[lid as usize], Cls::P | Cls::AUX) {
+                    total[c] += self.params.seg_start;
+                }
                 back[c] = best_p;
                 if let Some(a) = &adds {
                     for &(pi, _) in &a[ci] {
@@ -1171,6 +1203,7 @@ impl<'a> Converter<'a> {
 
     /// predict と同じ並びで、候補と、その語の読みを返す（rid も入れる。選んだ語から学ぶのに使う）。
     pub fn predict_full(&self, prefix: &str, ctx: Option<&Context>, n: usize, prev: &str) -> Vec<(Candidate, String)> {
+        let (prev, _) = split_prev(prev);
         let mut sc = Scorer::new(self, ctx);
         let plen = prefix.chars().count();
         let mut readings: BTreeSet<String> = BTreeSet::new();
@@ -1300,7 +1333,7 @@ mod tests {
             vec![node(0, 0, "<BOS>"), node(0, 2, "雨"), node(2, 3, "が"), node(3, 5, "降る"), node(3, 5, "振る")];
         let back = vec![0, 0, 1, 0, 0];
         let p = Params::default();
-        let lm = SegLm::new(Some(&b), &p, &[Cls::OTHER], reading, &chars, &nodes).unwrap();
+        let lm = SegLm::new(Some(&b), None, &p, &[Cls::OTHER], reading, &chars, &nodes).unwrap();
         assert_eq!(lm.cls, vec![Cls::OTHER, Cls::N, Cls::P, Cls::V, Cls::V]);
         let adds = lm.adds(&[2], &[3, 4], &nodes, &back);
         // 降る：雨 が のあとに多い（対数比 ln((200 − 10 + κ P(降る|が)) / (800 + κ) / P(降る|が)) を上限 3 で）
@@ -1311,9 +1344,14 @@ mod tests {
         assert!(adds[0][0].1 < 0.0);
         // 振る：雨 が のあとの回数が少ないので中立
         assert!(adds[1].is_empty());
+        // あなたの記録に ふる の語があれば、そこは一般の文章の組を使わない
+        let mut user = UserModel::new();
+        user.uni.entry("ふる".to_string()).or_default().insert(SurfCls("振る".to_string(), Cls::V), 1);
+        let lm = SegLm::new(Some(&b), Some(&user), &p, &[Cls::OTHER], reading, &chars, &nodes).unwrap();
+        assert!(lm.adds(&[2], &[3, 4], &nodes, &back).iter().all(Vec::is_empty));
         // 強さ 0 なら使わない
         let off = Params { seg_base: 0.0, ..Params::default() };
-        assert!(SegLm::new(Some(&b), &off, &[Cls::OTHER], reading, &chars, &nodes).is_none());
+        assert!(SegLm::new(Some(&b), None, &off, &[Cls::OTHER], reading, &chars, &nodes).is_none());
     }
 
     #[test]

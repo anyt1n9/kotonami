@@ -35,7 +35,7 @@ import numpy as np
 from .analyze import Analyzer, has_kanji, is_kanji_or_kata, sentences, skeleton, stem, word_key
 from .base import BaseModel
 from .dictionary import SystemDictionary
-from .user_model import BOS, NUM, UserModel
+from .user_model import BOS, MID, NUM, UserModel
 
 CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
 
@@ -61,6 +61,7 @@ class Params:
     seg_kappa: float = 50.0    # 1 段目の組：回数の少ない語を中立に寄せる強さ
     seg_disc: float = 10.0     # 1 段目の組：組の回数から引く数（引いて残らなければ使わない）
     seg_base_cap: float = 3.0  # 1 段目の組：対数比の上限（下限はその負）
+    seg_start: float = 2000.0  # 1 段目：文の頭で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
     margin: float = 3000.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
     base_beta: float = 50.0    # 基礎の直前の語：同上
@@ -487,6 +488,12 @@ def top_cls(recs, surface: str) -> Optional[str]:
     return best[0] if best else None
 
 
+def split_prev(prev: str) -> tuple[str, bool]:
+    """直前の語の印から、記録を引くときの印と「文の頭か」を出す（<MID> は記録では <BOS> と同じに扱う。
+    直前の語がわからないことは同じなので。ただし文の頭ではない）。"""
+    return (BOS, False) if prev == MID else (prev, prev == BOS)
+
+
 class _SegLm:
     """1 段目の語の組：一般の文章でよく続く語の組を、道のコストから引く（区切り方を直す。例：朝から雨が降る の 降る｜そう）。
 
@@ -497,9 +504,11 @@ class _SegLm:
       P(c | p2 p) = (p2 p のあとに c が出た回数 − d + κ P(c | p)) / (p2 のあとに p が出た回数 + κ)
     d は seg_disc。回数から d を引いて残らない組と、記録のない組は中立の 0。それぞれ ±seg_base_cap まで。
     内容語・助詞かは、一般の文章でその読み・表記がいちばん多く使われた品詞で決める（辞書には名詞の「の」もあるので）。
+    あなたの記録にその読みの語がある節は、今の語として見ない（そこはあなたの使い方の分＝seg_w に任せる。
+    一般の文章の組で、あなたがいつも書く区切り方を崩さないように）。
     """
 
-    def __init__(self, base: BaseModel, p: Params, sys_cls, rd: list, sf: list, lid: list) -> None:
+    def __init__(self, base: BaseModel, user, p: Params, sys_cls, rd: list, sf: list, lid: list) -> None:
         self.base = base
         self.w = p.seg_base * p.temp
         self.w_tri, self.kappa, self.disc, self.cap = p.seg_tri, p.seg_kappa, p.seg_disc, p.seg_base_cap
@@ -507,7 +516,8 @@ class _SegLm:
         self.rd, self.sf = rd, sf
         unis = [base.uni.get(r) for r in rd]
         self.n_prev = [base.freq.get(s, 0) for s in sf]
-        self.n_cur = [BaseModel.count_any(u, s) if u else 0 for u, s in zip(unis, sf)]
+        self.n_cur = [BaseModel.count_any(u, s) if u and not (user and user.uni.get(r)) else 0
+                      for u, s, r in zip(unis, sf, rd)]
         # 記録がなければ辞書の品詞（左 ID から）
         self.cls = []
         for u, s, l_ in zip(unis, sf, lid):
@@ -578,9 +588,10 @@ class Converter:
     # ---- 変換 ---------------------------------------------------------
     def convert(self, reading: str, ctx: Optional[Context] = None, n_candidates: int = 8,
                 prev: str = BOS) -> list[Segment]:
-        """prev：カーソルの直前が文の頭・記号なら <BOS>、数字なら <NUM>（user_model.prev_marker）。"""
+        """prev：直前の語の印（user_model.prev_marker。文の頭なら <BOS>、数字のあとなら <NUM>、文の途中なら <MID>）。"""
         sc = _Scorer(self, ctx)
-        path, rd, lid = self._segment(sc, reading, prev)
+        prev, start = split_prev(prev)
+        path, rd, lid = self._segment(sc, reading, prev, start)
         # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         # 話題の手がかりにする（その区切り自身の語は入れない）
         # 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
@@ -610,8 +621,8 @@ class Converter:
                         for sg in segs]
         return segs
 
-    def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS):
-        """1 段目：辞書のコストで区切り方を決める（ビタビ法）。"""
+    def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS, start: bool = True):
+        """1 段目：辞書のコストで区切り方を決める（ビタビ法）。start：読みが文の頭から始まるか（split_prev）。"""
         n = len(reading)
         conn = self.sys.conn
         rd, sf, lid, rid, cost, end = [''], [prev_word], [0], [0], [0.0], [0]   # 0 番は文頭
@@ -632,7 +643,7 @@ class Converter:
 
         lm = None
         if sc.base is not None and self.params.seg_base and sc.base.total > 0:
-            lm = _SegLm(sc.base, self.params, self.sys.cls, rd, sf, lid)
+            lm = _SegLm(sc.base, sc.user, self.params, self.sys.cls, rd, sf, lid)
         lid_a, rid_a, cost_a = np.array(lid), np.array(rid), np.array(cost)
         total = np.full(len(rd), np.inf); total[0] = 0.0
         back = np.zeros(len(rd), dtype=np.int64)
@@ -653,6 +664,10 @@ class Converter:
                     M = M + L
             bi = M.argmin(axis=0)
             total[ca] = M[bi, np.arange(len(cur))] + cost_a[ca]
+            if i == 0 and start:   # 文の頭の助詞・助動詞（文の頭から始まる節は、前が文頭の 0 番だけ）
+                for c in cur:
+                    if self.sys.cls[lid[c]] in ('P', 'AUX'):
+                        total[c] += self.params.seg_start
             back[ca] = pa[bi]
             for c in cur:
                 ends[end[c]].append(c)
@@ -696,6 +711,7 @@ class Converter:
         同じ読みの中の順番は変換と同じ並べ直し（頻度・直前の語・話題・繰り返し）。
         読みをまたいで比べるときは、辞書のコストに、よく打つ語・文脈に合う語の分をそのまま足す。
         """
+        prev, _ = split_prev(prev)
         sc = _Scorer(self, ctx)
         readings = set()
         if len(prefix) >= 2:

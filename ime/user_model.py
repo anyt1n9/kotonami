@@ -22,6 +22,10 @@ from .analyze import Analyzer, has_kanji, is_hiragana, sentences, stem, word_key
 
 BOS = '<BOS>'
 NUM = '<NUM>'
+# 文の途中（直前が語・閉じ括弧・読点など）。記録を引くときは <BOS> と同じに扱い、文の頭でだけ効かせることには使わない
+MID = '<MID>'
+# このあとが文の頭になる文字（改行・文の終わり・開き括弧）
+STARTS_AFTER = '。．.！？!?「『（(【［[〈《〔｛{“‘'
 
 
 def is_number(s: str) -> bool:
@@ -29,9 +33,14 @@ def is_number(s: str) -> bool:
 
 
 def prev_marker(text_before: str) -> str:
-    """カーソルの直前の文字から、直前の語の印を決める（数字なら <NUM>、それ以外は <BOS>）。"""
+    """カーソルの直前の文字から、直前の語の印を決める
+    （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、それ以外は <MID>）。"""
     t = text_before.rstrip(' 　')
-    return NUM if t and t[-1].isdigit() else BOS
+    if not t:
+        return BOS
+    if t[-1].isdigit():
+        return NUM
+    return BOS if t[-1].isspace() or t[-1] in STARTS_AFTER else MID
 
 
 def notation_of(t):
