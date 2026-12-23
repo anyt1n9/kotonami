@@ -44,8 +44,8 @@ PY
 
 if [ -s "$base/base.tsv" ]; then
   # 1 行目（形式の印）と、回数（最後の欄）が min 以上の行だけを残す。話題の行（n・k・c）はそのまま残す
-  # （まれな語の、回数は少ないが強い組を選んで残してあるため）
-  awk -F'\t' -v m="$min" 'NR == 1 || $1 == "n" || $1 == "k" || $1 == "c" || $NF >= m' "$base/base.tsv" > "$tmp/base.tsv"
+  # （まれな語の、回数は少ないが強い組を選んで残してあるため）。芯の組の行（g）も残す（床を拭く のような日常の組は回数が少ない）
+  awk -F'\t' -v m="$min" 'NR == 1 || $1 == "n" || $1 == "k" || $1 == "c" || $1 == "g" || $NF >= m' "$base/base.tsv" > "$tmp/base.tsv"
   cp "$base/LICENSE-wiki40b" "$out/licenses/base-LICENSE-wiki40b.txt"
   cp "$base/AOZORA-WORKS.tsv" "$out/licenses/base-AOZORA-WORKS.txt"
   if [ -s "$base/TATOEBA-CONTRIBUTORS.tsv" ]; then
@@ -54,7 +54,7 @@ if [ -s "$base/base.tsv" ]; then
   {
     cat "$base/SOURCE.txt"
     echo
-    echo "ブラウザ版（data/kotonami-data.zip の base.tsv）は、この base.tsv から、さらに回数が $min より少ない行（話題の行を除く）を捨てたもの（kotonami の scripts/build_web.sh）。"
+    echo "ブラウザ版（data/kotonami-data.zip の base.tsv）は、この base.tsv から、さらに回数が $min より少ない行（話題の行と芯の組の行を除く）を捨てたもの（kotonami の scripts/build_web.sh）。"
     echo "版：$(cat "$base/VERSION")"
   } > "$out/licenses/base-SOURCE.txt"
 else
