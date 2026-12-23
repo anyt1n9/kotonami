@@ -1,10 +1,11 @@
 //! 一般の文章から、基礎の記録（多くの人の書き方）を作る。
 //!
-//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--threads 4]
+//! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--key-min 2] [--threads 4]
 //!         [--topic-min 5] [--topic-lr 1.0] [--topic-g2 20] [--topic-top 50] 文章 … [--tri 文章 …] [--weight N 文章 …]
 //! 文章は、1 行 1 段落のテキストか、Wiki-40B の TFRecord（名前に .tfrecord を含むもの。scripts/build_base.sh が取ってくる）。
 //! あなたの記録と同じ数え方で数え（読みごとの表記・直前の語ごとの表記・辞書にない名詞）、助詞のあとの語は
-//! その前の内容語・助詞との組でも数える。min 回より少ないものは捨てる（基礎の記録を小さくする）。
+//! その前の内容語・助詞との組でも数える（読みごとの表記と、「を」のあとは語の芯ごとにも）。min 回より少ないものは捨てる
+//! （基礎の記録を小さくする。語の芯ごとの組は、活用形をまとめても回数が少ないので key-min 回）。
 //! --tri のあとの文章（青空文庫のように、表記が今と違う文章）は、助詞の前の内容語との組だけに数える
 //! （「傘を」のあとの「さす」のような語の選び方は今と同じでも、読みごとの表記（坐る・積った）は古いため）。
 //! --weight N のあとの文章（日常の短い文のように、少ないが大事な文章）は、語と組の回数を N 倍して数える
@@ -160,6 +161,7 @@ fn topic_targets(m: &UserModel, min: u32) -> HashSet<String> {
 
 fn main() -> Result<()> {
     let (mut out, mut min, mut threads, mut files, mut tri_files) = (None, 5u32, 4usize, Vec::new(), Vec::new());
+    let mut key_min = 2u32;
     let mut weighted: Vec<(u32, PathBuf)> = Vec::new();
     let mut topt = TopicOpts { min_pair: 5, min_lr: 1.0, min_g2: 20.0, top: 50 };
     let mut it = std::env::args().skip(1);
@@ -167,6 +169,7 @@ fn main() -> Result<()> {
         match a.as_str() {
             "--out" => out = Some(PathBuf::from(it.next().context("--out のあとにファイルがありません")?)),
             "--min" => min = it.next().context("--min のあとに数がありません")?.parse()?,
+            "--key-min" => key_min = it.next().context("--key-min のあとに数がありません")?.parse()?,
             "--threads" => threads = it.next().context("--threads のあとに数がありません")?.parse::<usize>()?.max(1),
             "--tri" => tri_files.push(PathBuf::from(it.next().context("--tri のあとにファイルがありません")?)),
             "--weight" => {
@@ -270,18 +273,19 @@ fn main() -> Result<()> {
         topic.merge(p);
     }
     base.prune(min);
-    tri.prune(min);
+    tri.prune(min, key_min);
     let targets = topic_targets(&base, topt.min_pair);
     let topic = topic.finish(|k| targets.contains(k), topt, 8);
     BaseModel::write(&base, &tri, &topic, &out)?;
     let z = BaseModel::open(&out)?.sizes();
     eprintln!(
-        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）・話題 {} 語 {} 組（段落 {}）",
+        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）・芯の組 {}（{key_min} 回以上）・話題 {} 語 {} 組（段落 {}）",
         out.display(),
         z.readings,
         z.pairs,
         z.triples,
         z.words,
+        z.key_pairs,
         z.topic_keys,
         z.topic_pairs,
         topic.units

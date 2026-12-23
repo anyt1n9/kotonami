@@ -77,6 +77,9 @@ class Params:
     next_kappa: float = 50.0   # 次の語：回数の少ない候補を中立に寄せる強さ
     next_cap: float = 3.0      # 次の語：対数比の上限（下限はその負）
     next_func: float = 0.0     # 次の語が助詞・助動詞などの機能語のとき、その語との組に掛ける重み（その次の語との組には掛けない）
+    w_key: float = 0.5         # 芯の組：その前の内容語と「を」のあとに、候補の語の芯が出やすいか（「を」だけのあとと比べた対数比）の強さ
+    key_kappa: float = 50.0    # 芯の組：回数の少ない組を中立に寄せる強さ
+    key_cap: float = 3.0       # 芯の組：対数比の上限（下限はその負）
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
@@ -373,6 +376,7 @@ class _Scorer:
                 if n and label:
                     why[s].append(label if label == '話題' else f'{label} {n}')
 
+        keys = None   # 芯の組：(その前の語・「を」のあと, 「を」だけのあと) の語の芯ごとの回数（基礎の記録にあるのは「を」だけ）
         if self.base:
             # 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
             # あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
@@ -392,6 +396,10 @@ class _Scorer:
                 c = tri_backoff(self.base.tri, prev2, prev_surface, r) if prev2 else None
                 if c:
                     update(lambda s, cls: cnt(c, s, cls), self.p.base_tri, self.p.base_cap_tri, '')
+                if prev2 and self.p.w_key:
+                    ab, b = self.base.keys.get((prev2, prev_surface)), self.base.keys.get(('', prev_surface))
+                    if ab is not None and b is not None:
+                        keys = (ab, b)
         if self.user:
             # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
             self.notation(r, scored, elig, p, why)
@@ -406,6 +414,31 @@ class _Scorer:
             keyed = {s: word_key(s) for s in elig}
             keyed = {s: k for s, k in keyed.items() if k}
         final = {s: -T * math.log(max(p[s], 1e-300)) for s in scored}
+        if keys is not None:
+            # 芯の組：log( P(語の芯 | その前の語 を) / P(語の芯 | を) )。活用形をまたいで数えた、何をどうするかの語の選び方
+            # （写真 を のあとの とっ は 撮っ、上着 を のあとの き は 着）。送りがなだけが違う候補は、次の語と同じく確率の重みで平均する
+            ab, b = keys
+            kk = {s: word_key(s) for s in elig}
+            kk = {s: k for s, k in kk.items() if k}
+            n_ab, n_b = float(ab.get('', 0)), float(b.get('', 0))
+            if len(kk) >= 2 and n_ab > 0 and n_b > 0:
+                w, kap, cap = self.p.w_key, self.p.key_kappa, self.p.key_cap
+                raw = {}
+                for s, k in kk.items():
+                    q = b.get(k, 0) / n_b
+                    # 助詞のあとにも出ない芯は、その前の語のあとにも出ない（どちらも回数 0）。比は q によらない
+                    lr = math.log((ab.get(k, 0) + kap * q) / (n_ab + kap) / q) if q > 0 else math.log(kap / (n_ab + kap))
+                    raw[s] = w * max(-cap, min(cap, lr))
+                kv = skeleton_avg(kk, raw, p)
+                kmax = max(kv.values())
+                label = f'「{prev2}{prev_surface}」のあと'
+                for s in kk:
+                    final[s] -= T * kv[s]
+                    if kv[s] > 0 and kv[s] == kmax:
+                        why[s].append(label)
+                # ひらがなの候補は、いちばん合う語をかなで書いたものと見る（かなで書くか漢字で書くかは、この組では決めない）
+                if r in scored:
+                    final[r] -= T * kmax
         if self.next is not None and self.uses_next():
             # 次の語：候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所）。
             # 送りがなだけが違う候補・ひらがなの候補は、話題と同じく確率の重みで平均する（書き方は次の語では決めない）

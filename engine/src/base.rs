@@ -6,6 +6,10 @@
 //! - bi    : 直前の語のあとの、読みごとの表記の回数（例：「の」のあとの さら は 皿）
 //! - tri   : 直前の語が助詞のとき、その前の内容語と助詞のあとの、読みごとの表記の回数
 //!   （例：「写真」「を」のあとの とる は 撮る。「を」のあとだけでは「取る」が多い）
+//! - 芯の組 : 内容語・「を」のあとに来た内容語の、語の芯ごとの回数（例：「床」「を」のあとの 拭）。tri と同じ所を数えるが、
+//!   活用形（拭く・拭い・拭き）と送りがなをまとめるので、日常の言い回しのように回数の少ない組も残る
+//!   （「を」だけ：何を・どうするかの組は、語をよく決める。ほかの助詞では、口が 悪い のように品詞をまたいでまとまり、悪くなった）。
+//!   その前の語が空の行は助詞だけのあとの合計、語の芯が空の行はその前の語・助詞のあとの合計
 //! - words : システム辞書にない名詞（例：しょうでんりょく → 省電力）
 //! - 話題  : 同じ読みの語（観賞・鑑賞・干渉）ごとに、同じ段落に偶然より多く出る語の芯（観賞 なら 熱帯魚・水槽）。
 //!   あなたの記録の cooc と同じ数え方（段落ごとの語の芯の組）。はじめて書く話題でも、文脈で候補を選べるように
@@ -17,6 +21,7 @@
 //!   u <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
 //!   b <TAB> 直前の語 <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
 //!   t <TAB> その前の語 <TAB> 直前の語（助詞） <TAB> 読み <TAB> 表記 <TAB> 分類 <TAB> 回数
+//!   g <TAB> その前の語（空なら合計） <TAB> 直前の語（助詞） <TAB> 語の芯（空なら合計） <TAB> 回数
 //!   w <TAB> 読み <TAB> 表記 <TAB> 回数
 //!   n <TAB> 段落の数
 //!   k <TAB> 語の芯 <TAB> その語が出た段落の数
@@ -34,11 +39,13 @@ use anyhow::{bail, Context as _, Result};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::analyze::{Cls, Token};
+use crate::text::word_key;
 use crate::user_model::UserModel;
 
-/// ファイルの最初の行。2 で tri の行、3 で話題の行（n・k・c）が加わった（前の版のファイルも読める。ない表は空として）。
-const HEADER: &str = "# kotonami-base 3";
-const HEADERS_OLD: [&str; 2] = ["# kotonami-base 1", "# kotonami-base 2"];
+/// ファイルの最初の行。2 で tri の行、3 で話題の行（n・k・c）、4 で芯の組の行（g）が加わった
+/// （前の版のファイルも読める。ない表は空として）。
+const HEADER: &str = "# kotonami-base 4";
+const HEADERS_OLD: [&str; 3] = ["# kotonami-base 1", "# kotonami-base 2", "# kotonami-base 3"];
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -89,6 +96,8 @@ pub struct BaseModel {
     bi: Table,
     tri: Table,
     words: Table,
+    /// 芯の組：鍵は (その前の語, 助詞, "")、表記の欄に語の芯（分類は使わない）
+    keys: Table,
     topic: Topic,
     /// 表記ごとの回数（読み・分類をまたいだ uni の合計。表記の順）と、すべての回数の合計。次の語を見るときに使う
     freq: Vec<(Span, u32)>,
@@ -104,6 +113,8 @@ pub struct Sizes {
     pub pairs: usize,
     /// その前の語・助詞との組の数
     pub triples: usize,
+    /// 芯の組：(その前の語, 助詞) の数（合計の行も入れて）
+    pub key_pairs: usize,
     /// 辞書にない名詞の数
     pub words: usize,
     /// 話題：文脈の手がかりを持つ候補の語の芯の数
@@ -112,12 +123,17 @@ pub struct Sizes {
     pub topic_pairs: usize,
 }
 
-/// (その前の内容語, 直前の助詞, 読み) → 表記ごとの回数。基礎の記録を作るときに数える。
+/// 芯の組を数える助詞。
+pub const KEY_PARTICLES: [&str; 1] = ["を"];
+
+/// (その前の内容語, 直前の助詞, 読み) → 表記ごとの回数と、(その前の内容語, 直前の助詞) → 語の芯ごとの回数（芯の組）。
+/// 基礎の記録を作るときに数える。
 /// 組の数が多い（一般の文章 1.7 億字で数百万）ので、文字列は 1 度だけ持ち、表は番号で持つ。並びは初めて出た順。
 #[derive(Default)]
 pub struct TriCounts {
     strs: IndexSet<String>,
     map: IndexMap<[u32; 3], Vec<(u32, Cls, u32)>>,
+    keys: IndexMap<[u32; 2], Vec<(u32, u32)>>,
 }
 
 impl TriCounts {
@@ -143,8 +159,20 @@ impl TriCounts {
         }
     }
 
+    /// 芯の組：(a, b) のあとの語の芯 key に n を足す。合計の行（a が空・key が空）にも足す。
+    pub fn add_key(&mut self, a: &str, b: &str, key: &str, n: u32) {
+        let (ia, ib, ik, ie) = (self.id(a), self.id(b), self.id(key), self.id(""));
+        for (x, k) in [(ia, ik), (ia, ie), (ie, ik), (ie, ie)] {
+            let e = self.keys.entry([x, ib]).or_default();
+            match e.iter_mut().find(|y| y.0 == k) {
+                Some(y) => y.1 += n,
+                None => e.push((k, n)),
+            }
+        }
+    }
+
     /// 文の短い単位の語の並びから、助詞のあとの語を、その前の内容語（名詞・動詞・形容詞・副詞）・助詞と組にして数える。
-    /// 英数字・記号（読みのない語）をはさんだ所は数えない。
+    /// 助詞が KEY_PARTICLES で、あとの語が内容語で語の芯があれば、芯の組でも数える。英数字・記号（読みのない語）をはさんだ所は数えない。
     pub fn count(&mut self, toks_a: &[Token]) {
         let (mut p2, mut p1): (Option<&Token>, Option<&Token>) = (None, None);
         for t in toks_a {
@@ -155,6 +183,11 @@ impl TriCounts {
             if let (Some(a), Some(b)) = (p2, p1) {
                 if b.cls == Cls::P && a.cls.is_content() {
                     self.add(&a.surface, &b.surface, r, &t.surface, t.cls, 1);
+                    let key = word_key(&t.surface)
+                        .filter(|_| t.cls.is_content() && KEY_PARTICLES.contains(&b.surface.as_str()));
+                    if let Some(k) = key {
+                        self.add_key(&a.surface, &b.surface, k, 1);
+                    }
                 }
             }
             (p2, p1) = (p1, Some(t));
@@ -174,14 +207,28 @@ impl TriCounts {
                 }
             }
         }
+        for (k, v) in other.keys {
+            let e = self.keys.entry([ids[k[0] as usize], ids[k[1] as usize]]).or_default();
+            for (s, n) in v {
+                let s = ids[s as usize];
+                match e.iter_mut().find(|x| x.0 == s) {
+                    Some(x) => x.1 += n,
+                    None => e.push((s, n)),
+                }
+            }
+        }
     }
 
-    /// min 回より少ないものを消す。
-    pub fn prune(&mut self, min: u32) {
+    /// min 回より少ないものを消す（芯の組は key_min 回）。
+    pub fn prune(&mut self, min: u32, key_min: u32) {
         for v in self.map.values_mut() {
             v.retain(|x| x.2 >= min);
         }
         self.map.retain(|_, v| !v.is_empty());
+        for v in self.keys.values_mut() {
+            v.retain(|x| x.1 >= key_min);
+        }
+        self.keys.retain(|_, v| !v.is_empty());
     }
 
     /// ((その前の語, 助詞, 読み), [(表記, 分類, 回数)]) を順に。
@@ -191,6 +238,13 @@ impl TriCounts {
         self.map
             .iter()
             .map(move |(k, v)| ((st(k[0]), st(k[1]), st(k[2])), v.iter().map(|x| (st(x.0), x.1, x.2)).collect()))
+    }
+
+    /// 芯の組：((その前の語, 助詞), [(語の芯, 回数)]) を順に（合計の行は空の文字列）。
+    #[allow(clippy::type_complexity)]
+    pub fn iter_keys(&self) -> impl Iterator<Item = ((&str, &str), Vec<(&str, u32)>)> + '_ {
+        let st = |i: u32| self.strs.get_index(i as usize).unwrap().as_str();
+        self.keys.iter().map(move |(k, v)| ((st(k[0]), st(k[1])), v.iter().map(|x| (st(x.0), x.1)).collect()))
     }
 }
 
@@ -408,6 +462,11 @@ impl BaseModel {
         self.find(&self.tri, prev2, prev, reading)
     }
 
+    /// 芯の組：その前の語 prev2（空なら合計）・助詞 prev のあとの、語の芯ごとの回数（get_any(語の芯)。空の芯は合計）。
+    pub fn keys(&self, prev2: &str, prev: &str) -> Option<Counts<'_>> {
+        self.find(&self.keys, prev2, prev, "")
+    }
+
     /// システム辞書にない名詞（表記ごとの回数。分類はいつも名詞）。
     pub fn words(&self, reading: &str) -> Option<Counts<'_>> {
         self.find(&self.words, reading, "", "")
@@ -450,6 +509,7 @@ impl BaseModel {
             readings: self.uni.keys.len(),
             pairs: self.bi.keys.len(),
             triples: self.tri.keys.len(),
+            key_pairs: self.keys.keys.len(),
             words: self.words.recs.len(),
             topic_keys: self.topic.targets.len(),
             topic_pairs: self.topic.ctx.len(),
@@ -480,8 +540,8 @@ impl BaseModel {
         }
         let mut seen: HashMap<&str, Span> = HashMap::new();
         // 表ごとに、鍵と表記をファイルの順に入れ、あとで鍵だけを鍵の順に並べる（同じ鍵の行は続いている）
-        let mut tables: [Table; 4] = Default::default();
-        let mut last: [(&str, &str, &str); 4] = Default::default();
+        let mut tables: [Table; 5] = Default::default();
+        let mut last: [(&str, &str, &str); 5] = Default::default();
         // 話題の表：(語の芯, 段落の数) と (候補, 文脈の語, 段落の数)
         let mut df: Vec<(Span, u32)> = Vec::new();
         let mut pairs: Vec<(Span, Span, u32)> = Vec::new();
@@ -511,10 +571,11 @@ impl BaseModel {
                 "b" => (1, next()?, next()?, ""),
                 "t" => (2, next()?, next()?, next()?),
                 "w" => (3, next()?, "", ""),
+                "g" => (4, next()?, next()?, ""),
                 _ => bail!("基礎の記録の行の形が違います：{line}"),
             };
             let s = next()?;
-            let cls = if t == 3 { "N" } else { next()? };
+            let cls = if t >= 3 { "N" } else { next()? };
             let n = next()?;
             let cls = Cls::parse(cls).with_context(|| format!("知らない品詞の分類です：{cls}"))?;
             let n: u32 = n.parse().with_context(|| format!("回数が読めません：{line}"))?;
@@ -546,8 +607,8 @@ impl BaseModel {
             tb.keys.shrink_to_fit();
             tb.recs.shrink_to_fit();
         }
-        let [uni, bi, tri, words] = tables;
-        (m.uni, m.bi, m.tri, m.words) = (uni, bi, tri, words);
+        let [uni, bi, tri, words, keys] = tables;
+        (m.uni, m.bi, m.tri, m.words, m.keys) = (uni, bi, tri, words, keys);
         if !df.windows(2).all(|w| st(w[0].0) < st(w[1].0)) {
             df.sort_unstable_by(|x, y| st(x.0).cmp(st(y.0)));
             if let Some(w) = df.windows(2).find(|w| st(w[0].0) == st(w[1].0)) {
@@ -585,7 +646,7 @@ impl BaseModel {
         Ok(m)
     }
 
-    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri、話題の表）。
+    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri・芯の組、話題の表）。
     pub fn write(model: &UserModel, tri: &TriCounts, topic: &TopicTable, path: &Path) -> Result<()> {
         if let Some(d) = path.parent() {
             fs::create_dir_all(d)?;
@@ -613,12 +674,21 @@ impl BaseModel {
                 }
             }
         }
-        let mut tri: Vec<_> = tri.iter().collect();
-        tri.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-        for ((a, b, r), c) in tri {
+        let mut tris: Vec<_> = tri.iter().collect();
+        tris.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+        for ((a, b, r), c) in tris {
             for (s, cls, n) in c {
                 if ok(a) && ok(b) && ok(r) && ok(s) {
                     writeln!(w, "t\t{a}\t{b}\t{r}\t{s}\t{}\t{n}", cls.as_str())?;
+                }
+            }
+        }
+        let mut keys: Vec<_> = tri.iter_keys().collect();
+        keys.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+        for ((a, b), c) in keys {
+            for (k, n) in c {
+                if ok(a) && ok(b) && ok(k) {
+                    writeln!(w, "g\t{a}\t{b}\t{k}\t{n}")?;
                 }
             }
         }
@@ -651,6 +721,41 @@ mod tests {
     use crate::user_model::{Pair, SurfCls};
 
     #[test]
+    fn count_particle_pairs() {
+        let tok = |s: &str, r: &str, cls: Cls| Token {
+            surface: s.into(),
+            reading: Some(r.into()),
+            pos: String::new(),
+            content: cls.is_content(),
+            key: None,
+            cls,
+            lemma: s.into(),
+            base: s.into(),
+        };
+        let mut tri = TriCounts::new();
+        // 写真 を 撮っ た／雨 が 降っ た：読みごとの表記はどの助詞でも、語の芯は「を」のあとだけ数える
+        tri.count(&[
+            tok("写真", "しゃしん", Cls::N),
+            tok("を", "を", Cls::P),
+            tok("撮っ", "とっ", Cls::V),
+            tok("た", "た", Cls::AUX),
+        ]);
+        tri.count(&[tok("雨", "あめ", Cls::N), tok("が", "が", Cls::P), tok("降っ", "ふっ", Cls::V)]);
+        // 写真 を よく 撮る：助詞のすぐあとでない語は数えない
+        tri.count(&[
+            tok("写真", "しゃしん", Cls::N),
+            tok("を", "を", Cls::P),
+            tok("よく", "よく", Cls::ADV),
+            tok("撮る", "とる", Cls::V),
+        ]);
+        let mut keys: Vec<_> = tri.iter_keys().map(|(k, v)| (k.0.to_string(), k.1.to_string(), v.len())).collect();
+        keys.sort();
+        assert_eq!(keys, [("".into(), "を".into(), 2), ("写真".into(), "を".into(), 2)]);
+        let k: HashMap<_, _> = tri.iter_keys().find(|(k, _)| *k == ("写真", "を")).unwrap().1.into_iter().collect();
+        assert_eq!((k.get("撮").copied(), k.get("").copied(), k.get("よく").copied()), (Some(1), Some(1), None));
+    }
+
+    #[test]
     fn round_trip() {
         let mut m = UserModel::new();
         m.uni.entry("さら".into()).or_default().insert(SurfCls("皿".into(), Cls::N), 5);
@@ -667,8 +772,14 @@ mod tests {
         t2.add("野菜", "を", "いためる", "炒める", Cls::V, 5);
         t2.add("肩", "を", "いためる", "痛める", Cls::V, 2);
         t2.add("肩", "を", "いためる", "傷める", Cls::V, 1);
+        tri.add_key("床", "を", "拭", 3);
+        let mut t3 = TriCounts::new();
+        t3.add_key("床", "を", "拭", 1);
+        t3.add_key("床", "を", "吹", 1);
+        t3.add_key("風", "が", "吹", 5);
+        t2.merge(t3);
         tri.merge(t2);
-        tri.prune(2);
+        tri.prune(2, 2);
         let mut tc = TopicCounts::new();
         for para in [
             &["熱帯魚", "水槽", "観賞"][..],
@@ -710,7 +821,15 @@ mod tests {
         assert_eq!((b.surface_count("皿"), b.surface_count("更"), b.surface_count("鉢")), (6, 9, 0));
         assert_eq!(b.total_count(), 17);
         assert_eq!(b.bi("の", "さら").unwrap().get_any("皿"), 4);
-        assert_eq!(b.sizes(), Sizes { readings: 3, pairs: 1, triples: 2, words: 1, topic_keys: 2, topic_pairs: 2 });
+        assert_eq!(
+            b.sizes(),
+            Sizes { readings: 3, pairs: 1, triples: 2, words: 1, key_pairs: 4, topic_keys: 2, topic_pairs: 2 }
+        );
+        // 芯の組：床 を のあと 拭 4・吹 1（2 回より少ないので捨てる）。合計の行も（床 を のあと 5、を のあとの 拭 4）
+        let k = b.keys("床", "を").unwrap();
+        assert_eq!((k.get_any("拭"), k.get_any("吹"), k.get_any("")), (4, 0, 5));
+        assert_eq!((b.keys("", "を").unwrap().get_any("拭"), b.keys("", "が").unwrap().get_any("")), (4, 5));
+        assert!(b.keys("床", "が").is_none());
         assert_eq!((b.topic_units(), b.key_units("観賞"), b.key_units("映画"), b.key_units("水槽")), (6, 3, 3, 0));
         assert_eq!(
             (b.cooc("観賞", "熱帯魚"), b.cooc("鑑賞", "映画"), b.cooc("観賞", "映画"), b.cooc("映画", "鑑賞")),

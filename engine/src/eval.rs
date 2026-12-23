@@ -27,7 +27,7 @@ pub struct Item {
     pub surface: String,
     /// カーソルの前の文章（最大 300 字）
     pub context: String,
-    /// 直前の語の印（<BOS>・<NUM>）
+    /// 直前の語の印（<BOS>・<NUM>・<MID>。user_model::prev_marker）
     pub prev: &'static str,
     /// surface のほかに正解にする書き方（「{聞|聴}いて」の 聴いて）
     pub alts: Vec<String>,

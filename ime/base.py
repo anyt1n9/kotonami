@@ -4,10 +4,11 @@
 2 段目では弱く・回数に上限をつけて使い、あなたの記録がある所では使わない（engine.py）。
 
 作るのは Rust の kotonami-base（scripts/build_base.sh）。ここでは読むだけ。
-形式（UTF-8、タブ区切り。1 行目は "# kotonami-base 3"。1・2 のファイルも読める）：
+形式（UTF-8、タブ区切り。1 行目は "# kotonami-base 4"。1〜3 のファイルも読める）：
   u  読み  表記  分類  回数
   b  直前の語  読み  表記  分類  回数
   t  その前の内容語  直前の語（助詞）  読み  表記  分類  回数
+  g  その前の内容語（空なら合計）  直前の語（助詞）  語の芯（空なら合計）  回数   （芯の組：活用形をまとめた、助詞のあとの語）
   w  読み  表記  回数        （システム辞書にない名詞）
   n  段落の数                （以下は話題：同じ読みの語ごとに、同じ段落に偶然より多く出る語の芯）
   k  語の芯  その語が出た段落の数
@@ -19,13 +20,14 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-HEADER = '# kotonami-base 3'
-HEADERS = (HEADER, '# kotonami-base 2', '# kotonami-base 1')
+HEADER = '# kotonami-base 4'
+HEADERS = (HEADER, '# kotonami-base 3', '# kotonami-base 2', '# kotonami-base 1')
 
 
 class BaseModel:
     """uni[読み]・bi[(直前の語, 読み)]・tri[(その前の内容語, 助詞, 読み)] は ((表記, 分類, 回数), …)、
     words[読み] は ((表記, 回数), …)。どれもファイルの順。
+    keys[(その前の内容語, 助詞)] は {語の芯: 回数}（芯の組。その前の語が空なら助詞だけのあと、芯が空なら合計）。
     話題：units は段落の数、key_units[語の芯] は出た段落の数、cooc[候補][文脈の語] は両方が出た段落の数。
     freq[表記] は読み・分類をまたいだ回数、total はすべての回数の合計。"""
 
@@ -34,6 +36,7 @@ class BaseModel:
         self.bi: dict[tuple[str, str], tuple] = {}
         self.tri: dict[tuple[str, str, str], tuple] = {}
         self.words: dict[str, tuple] = {}
+        self.keys: dict[tuple[str, str], dict[str, int]] = {}
         self.units = 0
         self.key_units: dict[str, int] = {}
         self.cooc: dict[str, dict[str, int]] = {}
@@ -71,6 +74,8 @@ class BaseModel:
                     bi.setdefault((it(t[1]), it(t[2])), []).append((it(t[3]), it(t[4]), int(t[5])))
                 elif t[0] == 't' and len(t) == 7:
                     tri.setdefault((it(t[1]), it(t[2]), it(t[3])), []).append((it(t[4]), it(t[5]), int(t[6])))
+                elif t[0] == 'g' and len(t) == 5:
+                    m.keys.setdefault((it(t[1]), it(t[2])), {})[it(t[3])] = int(t[4])
                 elif t[0] == 'w' and len(t) == 4:
                     words.setdefault(it(t[1]), []).append((it(t[2]), int(t[3])))
                 elif t[0] == 'n' and len(t) == 2:

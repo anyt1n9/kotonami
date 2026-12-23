@@ -133,6 +133,13 @@ pub struct Params {
     pub next_cap: f64,
     /// 次の語が助詞・助動詞などの機能語のとき、その語との組に掛ける重み（その次の語との組には掛けない）
     pub next_func: f64,
+    /// 芯の組：直前の語が「を」のとき、その前の内容語と「を」のあとに、候補の語の芯が一般の文章で出やすいか
+    /// （「を」だけのあとと比べた対数比。写真 を → 撮る）の強さ。0 なら使わない
+    pub w_key: f64,
+    /// 芯の組：回数の少ない組を中立に寄せる強さ
+    pub key_kappa: f64,
+    /// 芯の組：対数比の上限（下限はその負）
+    pub key_cap: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -175,6 +182,9 @@ impl Default for Params {
             next_kappa: 50.0,
             next_cap: 3.0,
             next_func: 0.0,
+            w_key: 0.5,
+            key_kappa: 50.0,
+            key_cap: 3.0,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -633,6 +643,8 @@ impl<'a> Scorer<'a> {
             }
         };
 
+        // 芯の組：(その前の語・「を」のあと, 「を」だけのあと) の語の芯ごとの回数（基礎の記録にあるのは「を」だけ）
+        let mut keys = None;
         if let Some(base) = self.base {
             // 基礎（一般の文章）：辞書の確率を、多くの人の書き方で少しだけ直す。理由の欄には出さない。
             // あなたの記録がある所（この読みの頻度・この直前の語のあと）では使わない（あなたの書き方を一般の書き方で薄めない）。
@@ -652,6 +664,9 @@ impl<'a> Scorer<'a> {
                 }
                 if let Some(c) = if prev2.is_empty() { None } else { tri_backoff(base, prev2, prev_surface, r) } {
                     update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_tri, self.p.base_cap_tri, "");
+                }
+                if !prev2.is_empty() && self.p.w_key != 0.0 {
+                    keys = base.keys(prev2, prev_surface).zip(base.keys("", prev_surface));
                 }
             }
         }
@@ -682,6 +697,44 @@ impl<'a> Scorer<'a> {
             None => Vec::new(),
         };
         let mut fin: Vec<f64> = p.iter().map(|&x| -t * x.max(1e-300).ln()).collect();
+        if let Some((ab, b)) = &keys {
+            // 芯の組：log( P(語の芯 | その前の語 を) / P(語の芯 | を) )。活用形をまたいで数えた、何をどうするかの語の選び方
+            // （写真 を のあとの とっ は 撮っ、上着 を のあとの き は 着）。送りがなだけが違う候補は、次の語と同じく確率の重みで平均する
+            let kk: Vec<(usize, String)> = elig
+                .iter()
+                .filter_map(|&i| word_key(scored.get_index(i).unwrap().0).map(|k| (i, k.to_string())))
+                .collect();
+            let (n_ab, n_b) = (ab.get_any("") as f64, b.get_any("") as f64);
+            if kk.len() >= 2 && n_ab > 0.0 && n_b > 0.0 {
+                let (w, k, cap) = (self.p.w_key, self.p.key_kappa, self.p.key_cap);
+                let raw: Vec<f64> = kk
+                    .iter()
+                    .map(|(_, key)| {
+                        let q = b.get_any(key) as f64 / n_b;
+                        // 助詞のあとにも出ない芯は、その前の語のあとにも出ない（どちらも回数 0）。比は q によらない
+                        let lr = if q > 0.0 {
+                            ((ab.get_any(key) as f64 + k * q) / (n_ab + k) / q).ln()
+                        } else {
+                            (k / (n_ab + k)).ln()
+                        };
+                        w * lr.clamp(-cap, cap)
+                    })
+                    .collect();
+                let kv = skeleton_avg(&kk, &raw, &p);
+                let kmax = kv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let label = format!("「{prev2}{prev_surface}」のあと");
+                for (j, (i, _)) in kk.iter().enumerate() {
+                    fin[*i] -= t * kv[j];
+                    if kv[j] > 0.0 && kv[j] == kmax {
+                        why[*i].push(label.clone());
+                    }
+                }
+                // ひらがなの候補は、いちばん合う語をかなで書いたものと見る（かなで書くか漢字で書くかは、この組では決めない）
+                if let Some(k0) = scored.get_index_of(r) {
+                    fin[k0] -= t * kmax;
+                }
+            }
+        }
         if let (Some(nx), true) = (self.next.as_ref(), self.uses_next()) {
             // 次の語：候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所）。
             // 送りがなだけが違う候補・ひらがなの候補は、話題と同じく確率の重みで平均する（書き方は次の語では決めない）
@@ -1271,9 +1324,10 @@ impl<'a> Converter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{py_sum, tri_backoff, Node, Params, SegLm};
+    use super::{py_sum, tri_backoff, Converter, Node, Params, Scored, Scorer, SegLm};
     use crate::analyze::Cls;
     use crate::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
+    use crate::dictionary::SystemDictionary;
     use crate::user_model::{Pair, SurfCls, UserModel};
 
     #[test]
@@ -1352,6 +1406,50 @@ mod tests {
         // 強さ 0 なら使わない
         let off = Params { seg_base: 0.0, ..Params::default() };
         assert!(SegLm::new(Some(&b), None, &off, &[Cls::OTHER], reading, &chars, &nodes).is_none());
+    }
+
+    #[test]
+    fn key_pairs_after_object() {
+        // 一般の文章：写真 を のあとは 撮（活用形をまとめて 40 回）。を のあとだけなら 取 がずっと多い
+        let mut tri = TriCounts::new();
+        tri.add_key("写真", "を", "撮", 40);
+        tri.add_key("写真", "を", "取", 5);
+        tri.add_key("連絡", "を", "取", 2000);
+        tri.add_key("本", "を", "読", 5000);
+        let opt = TopicOpts { min_pair: 1, min_lr: 0.0, min_g2: 0.0, top: 1 };
+        let topic = TopicCounts::new().finish(|_| false, opt, 1);
+        let dir = std::env::temp_dir().join(format!("kotonami-keys-test-{}", std::process::id()));
+        let path = dir.join("base.tsv");
+        BaseModel::write(&UserModel::new(), &tri, &topic, &path).unwrap();
+        let b = BaseModel::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let sys = SystemDictionary::empty();
+        let mut scored = Scored::new();
+        scored.insert("取っ".to_string(), (0.0, 0, Cls::V));
+        scored.insert("撮っ".to_string(), (600.0, 0, Cls::V));
+        scored.insert("とっ".to_string(), (1200.0, 0, Cls::V));
+        let order = |p: Params, prev2: &str| {
+            let conv = Converter::new(&sys, None, p).with_base(Some(&b));
+            let mut sc = Scorer::new(&conv, None);
+            sc.rerank("とっ", &scored, "を", prev2).into_iter().map(|c| (c.surface, c.why, c.score)).collect::<Vec<_>>()
+        };
+        let got = order(Params::default(), "写真");
+        let names: Vec<&str> = got.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names, ["撮っ", "取っ", "とっ"]);
+        assert_eq!(got[0].1, "「写真を」のあと");
+        // 撮：対数比 ln((40 + κq) / (45 + κ) / q) は上限 3 で止まる。強さ 0.5、温度 500 で、コストから 750 を引く。
+        // ひらがなの候補も、いちばん合う語をかなで書いたものと見て、同じだけ引く
+        let s = |n: &str| got.iter().find(|c| c.0 == n).unwrap().2;
+        assert!((s("撮っ") - s("とっ") - (600.0 - 1200.0)).abs() < 1e-6);
+        let q: f64 = 2005.0 / 7045.0;
+        let lr_take = ((5.0 + 50.0 * q) / (45.0 + 50.0) / q).ln();
+        assert!((s("取っ") - s("撮っ") - (0.0 - 600.0 + 500.0 * 0.5 * (3.0 - lr_take))).abs() < 1e-6);
+        // その前の語がない・強さ 0 なら使わない
+        for (p, prev2) in [(Params::default(), ""), (Params { w_key: 0.0, ..Params::default() }, "写真")] {
+            let names: Vec<String> = order(p, prev2).into_iter().map(|c| c.0).collect();
+            assert_eq!(names, ["取っ", "撮っ", "とっ"]);
+        }
     }
 
     #[test]

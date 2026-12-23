@@ -25,10 +25,11 @@ out="$repo/data/base"
 src="$out/src"
 threads="${THREADS:-4}"
 min=5
+key_min=2
 tatoeba_x=4
 # 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
 aozora=0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65
-version="kotonami-base 3: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x min $min + topic g2"
+version="kotonami-base 4: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x min $min + topic g2 + keys min $key_min"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
 aozora_git=https://github.com/aozorahack/aozorabunko_text
 aozora_csv=https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip
@@ -83,7 +84,7 @@ python3 -I "$repo/scripts/tatoeba.py" tatoeba.tsv tatoeba.txt "$out/TATOEBA-CONT
 sents=$(wc -l < tatoeba.txt)
 
 cd "$repo"
-cargo run --release --quiet --bin kotonami-base -- --out "$out/base.tsv" --min "$min" --threads "$threads" \
+cargo run --release --quiet --bin kotonami-base -- --out "$out/base.tsv" --min "$min" --key-min "$key_min" --threads "$threads" \
   "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016 --tri "$src/aozora.txt" --weight "$tatoeba_x" "$src/tatoeba.txt"
 cp "$src/LICENSE" "$out/LICENSE-wiki40b"
 cat > "$out/SOURCE.txt" <<EOF
@@ -104,10 +105,11 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   ライセンスは CC BY 2.0 FR（https://creativecommons.org/licenses/by/2.0/fr/）。作者は Tatoeba の投稿者で、
   投稿者と使った文の数は TATOEBA-CONTRIBUTORS.tsv にある（「（持ち主なし）」は、いま投稿者のいない文）。
 変更：Wiki-40B は、文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・
-辞書にない名詞と、段落ごとに一緒に出た語の芯の組（同じ読みにほかの語がある語について、偶然より多く一緒に出るもの）を数えた。
+「を」の前の内容語ごとの、あとの語の芯（送りがなを除いた漢字の部分）・辞書にない名詞と、段落ごとに一緒に出た語の芯の組（同じ読みにほかの語がある語について、偶然より多く一緒に出るもの）を数えた。
 Tatoeba は、文を形態素解析して、Wiki-40B と同じものを、回数を $tatoeba_x 倍にして数えた（話題の組は 1 文を 1 段落として 1 回）。
 青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
-助詞の前の内容語ごとの表記だけを数えた。合わせて $min 回より少ないものを捨てた。
+助詞の前の内容語ごとの表記と、「を」の前の内容語ごとの語の芯だけを数えた。合わせて $min 回より少ないもの
+（語の芯は $key_min 回より少ないもの）を捨てた。
 人に渡すときは、このファイルと LICENSE-wiki40b・AOZORA-WORKS.tsv・TATOEBA-CONTRIBUTORS.tsv を一緒に渡し、CC BY-SA 3.0 で渡してください
 （Tatoeba の文は CC BY 2.0 FR で、作者の表示を残せば CC BY-SA 3.0 の中に入れられる）。
 EOF
