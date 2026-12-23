@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ブラウザ版を web/dist/ に組み立てる：ページ（web/www）・エンジン（WebAssembly）・辞書・基礎の記録・ライセンスの表示。
 #   web/dist/ をそのまま静的なファイルとして置けば動く（試すなら python3 -m http.server -d web/dist）。
-#   辞書・つながりのコスト・基礎の記録は 1 つの zip（data/kotonami-data.zip、約 32MB）にまとめ、
-#   ページが読み込むときに広げる。zip にはライセンスの表示（licenses/）も一緒に入れる。
+#   辞書・つながりのコスト・基礎の記録は zip（data/kotonami-data-1.zip・-2.zip。あわせて約 35MB。1 つ 30MiB まで）にまとめ、
+#   ページが読み込むときに広げる。どの zip にもライセンスの表示（licenses/）を一緒に入れる。
 #   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
 #   基礎の記録がなければ、辞書だけで動くページになる。
 # 先に scripts/fetch_data.sh（辞書）と、使うなら scripts/build_base.sh（基礎の記録）を動かしておく。
@@ -54,7 +54,7 @@ if [ -s "$base/base.tsv" ]; then
   {
     cat "$base/SOURCE.txt"
     echo
-    echo "ブラウザ版（data/kotonami-data.zip の base.tsv）は、この base.tsv から、さらに回数が $min より少ない行（話題の行と芯の組の行を除く）を捨てたもの（kotonami の scripts/build_web.sh）。"
+    echo "ブラウザ版（data/kotonami-data-*.zip の base.tsv）は、この base.tsv から、さらに回数が $min より少ない行（話題の行と芯の組の行を除く）を捨てたもの（kotonami の scripts/build_web.sh）。"
     echo "版：$(cat "$base/VERSION")"
   } > "$out/licenses/base-SOURCE.txt"
 else
@@ -92,23 +92,52 @@ with open(os.path.join(out, 'licenses', 'engine-THIRD-PARTY.txt'), 'w', encoding
     fh.write('\n'.join(parts))
 PY
 
-# zip にまとめる（ページが読み込む順に。ライセンスの表示も入れる）と、ページが読む目録（manifest.json）
+# zip にまとめる（ページが読み込む順に。ライセンスの表示も入れる）と、ページが読む目録（manifest.json）。
+# 置き場によっては 1 つのファイルの大きさに上限があるので、1 つ 30MiB までの zip に分ける（ファイルは切らない。
+# どの zip にもライセンスの表示を入れる）。ページはすべての zip を読んで、中身の一覧をあわせる
 python3 - "$tmp" "$out" <<'PY'
-import json, os, sys, zipfile
+import json, os, sys, zipfile, zlib
 tmp, out = sys.argv[1:]
-z = os.path.join(out, 'data', 'kotonami-data.zip')
+limit = 30 << 20
 names = [n for n in ('id.def', 'conn.bin', 'dict.txt', 'base.tsv') if os.path.exists(os.path.join(tmp, n))]
-files = [(n, os.path.join(tmp, n)) for n in names]
 lic = os.path.join(out, 'licenses')
-files += [('licenses/' + n, os.path.join(lic, n)) for n in sorted(os.listdir(lic))]
-with zipfile.ZipFile(z, 'w') as zf:
-    for n, p in files:
-        info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))  # 中身が同じなら同じ zip になるように
-        info.compress_type = zipfile.ZIP_DEFLATED
-        with open(p, 'rb') as fh:
-            zf.writestr(info, fh.read(), compresslevel=9)
+lics = [('licenses/' + n, os.path.join(lic, n)) for n in sorted(os.listdir(lic))]
+
+
+def packed(path):
+    """zip の中での大きさ（deflate、圧縮の強さ 9）の見積もり"""
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    with open(path, 'rb') as fh:
+        return len(c.compress(fh.read()) + c.flush()) + 200
+
+
+groups, size = [], limit
+lic_size = sum(packed(p) for _, p in lics)
+for n in names:
+    s = packed(os.path.join(tmp, n))
+    if s + lic_size > limit:
+        sys.exit(f'{n} が zip で {s} バイトになり、1 つの zip の上限 {limit} を超えます')
+    if size + s > limit:
+        groups.append([])
+        size = lic_size
+    groups[-1].append(n)
+    size += s
+for old in os.listdir(os.path.join(out, 'data')):
+    if old.startswith('kotonami-data') and old.endswith(('.zip', '.bin')):
+        os.remove(os.path.join(out, 'data', old))
+parts, total = [], 0
+for i, g in enumerate(groups):
+    name = f'data/kotonami-data-{i + 1}.zip'
+    with zipfile.ZipFile(os.path.join(out, name), 'w') as zf:
+        for n, p in [(n, os.path.join(tmp, n)) for n in g] + lics:
+            info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))  # 中身が同じなら同じ zip になるように
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with open(p, 'rb') as fh:
+                zf.writestr(info, fh.read(), compresslevel=9)
+    parts.append(name)
+    total += os.path.getsize(os.path.join(out, name))
 with open(os.path.join(out, 'data', 'manifest.json'), 'w', encoding='utf-8') as fh:
-    json.dump({'data': 'data/kotonami-data.zip', 'bytes': os.path.getsize(z), 'files': names}, fh, ensure_ascii=False)
+    json.dump({'parts': parts, 'bytes': total, 'files': names}, fh, ensure_ascii=False)
 PY
 
 ls -l "$out/data" "$out/kotonami.wasm"

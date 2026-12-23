@@ -25,6 +25,7 @@ function call(cmd) {
   return out;
 }
 
+// URL を読む。onChunk には、それまでに読んだバイト数を渡す
 async function fetchBytes(url, onChunk) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`データを読めません（${res.status}）`);
@@ -101,11 +102,18 @@ async function boot() {
   const { instance } = await WebAssembly.instantiate(await wasmRes.arrayBuffer(), {});
   W = instance.exports;
   text.textContent = '辞書と基礎の記録を読み込んでいます…';
-  const zip = await fetchBytes(man.data, n => {
-    bar.style.width = (100 * Math.min(n, man.bytes) / man.bytes).toFixed(1) + '%';
-    sub.textContent = `${mb(Math.min(n, man.bytes))} / ${mb(man.bytes)} MB`;
-  });
-  const ents = unzipList(zip);
+  // データの zip は、置き場の大きさの上限に合わせていくつかに分けてある。順に読んで、中身の一覧をあわせる
+  const ents = {};
+  let done = 0;
+  for (const url of man.parts ?? [man.data]) {
+    const zip = await fetchBytes(url, n => {
+      const k = Math.min(done + n, man.bytes);
+      bar.style.width = (100 * k / man.bytes).toFixed(1) + '%';
+      sub.textContent = `${mb(k)} / ${mb(man.bytes)} MB`;
+    });
+    done += zip.length;
+    Object.assign(ents, unzipList(zip));
+  }
   const parts = [['id.def', 0, '品詞の表'], ['conn.bin', 2, 'つながりのコスト'], ['dict.txt', 1, '辞書'], ['base.tsv', 3, '基礎の記録']];
   for (const [name, kind, label] of parts) {
     if (!ents[name]) {
