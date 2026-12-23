@@ -80,6 +80,7 @@ class Params:
     w_key: float = 0.5         # 芯の組：その前の内容語と「を」のあとに、候補の語の芯が出やすいか（「を」だけのあとと比べた対数比）の強さ
     key_kappa: float = 50.0    # 芯の組：回数の少ない組を中立に寄せる強さ
     key_cap: float = 3.0       # 芯の組：対数比の上限（下限はその負）
+    w_key_next: float = 0.3    # 次の語の芯の組：次の区切りが「を」とその次の内容語のとき、候補のあとの「を」のあとにその語の芯が出やすいか（かんそう を 書く → 感想）
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
@@ -199,6 +200,28 @@ class _Scorer:
     def uses_next(self) -> bool:
         """次の語を見るか（基礎の記録があって、強さが 0 でないとき）。"""
         return bool(self.p.w_next) and self.base is not None and self.base.total > 0
+
+    def next_key_lr(self, c: str) -> float:
+        """次の語の芯の組：次の区切りが「を」でその次が語の芯のある語のとき、
+        log( P(その次の語の芯 | c を) / P(その次の語の芯 | を) )（芯の組の表を逆向きに読む）。
+        c が「を」の前に出た記録がない・その語の芯が「を」のあとに出た記録がないときは中立の 0。±key_cap まで。
+        """
+        b = self.base
+        if b is None or self.next is None or self.next2 is None:
+            return 0.0
+        s1 = self.next[1]
+        k2 = word_key(self.next2[1]) if s1 == 'を' else None
+        if not k2:
+            return 0.0
+        ab, bb = b.keys.get((c, s1)), b.keys.get(('', s1))
+        if ab is None or bb is None:
+            return 0.0
+        n_ab, n_b = float(ab.get('', 0)), float(bb.get('', 0))
+        q = bb.get(k2, 0) / n_b if n_b > 0 else 0.0
+        if n_ab == 0 or q == 0:
+            return 0.0
+        k, cap = self.p.key_kappa, self.p.key_cap
+        return max(-cap, min(cap, math.log((ab.get(k2, 0) + k * q) / (n_ab + k) / q)))
 
     def next_lr(self, c: str) -> float:
         """次の語：候補 c のあとに次の区切りの語が出やすいかの対数比（一般の文章で数えた組から）。
@@ -445,7 +468,7 @@ class _Scorer:
             nk = {s: word_key(s) for s in elig}
             nk = {s: k for s, k in nk.items() if k}
             if len(nk) >= 2:
-                raw = {s: self.p.w_next * self.next_lr(s) for s in nk}
+                raw = {s: self.p.w_next * self.next_lr(s) + self.p.w_key_next * self.next_key_lr(s) for s in nk}
                 nv = skeleton_avg(nk, raw, p)
                 nmax = max(nv.values())
                 # 理由の欄：次の語（次が助詞なら、助詞とその次の語）の前

@@ -140,6 +140,9 @@ pub struct Params {
     pub key_kappa: f64,
     /// 芯の組：対数比の上限（下限はその負）
     pub key_cap: f64,
+    /// 次の語の芯の組：次の区切りが「を」とその次の内容語のとき、候補のあとの「を」のあとに、その語の芯が出やすいか
+    /// （「を」だけのあとと比べた対数比。かんそう を 書く → 感想）の強さ。0 なら使わない
+    pub w_key_next: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -185,6 +188,7 @@ impl Default for Params {
             w_key: 0.5,
             key_kappa: 50.0,
             key_cap: 3.0,
+            w_key_next: 0.3,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -451,6 +455,28 @@ impl<'a> Scorer<'a> {
             }
         }
         v
+    }
+
+    /// 次の語の芯の組：次の区切りが「を」でその次が語の芯のある語のとき、
+    /// log( P(その次の語の芯 | c を) / P(その次の語の芯 | を) )（芯の組の表を逆向きに読む）。
+    /// c が「を」の前に出た記録がない・その語の芯が「を」のあとに出た記録がないときは中立の 0。±key_cap まで。
+    fn next_key_lr(&self, c: &str) -> f64 {
+        let (Some(b), Some((_, s1, _)), Some((_, s2))) = (self.base, self.next.as_ref(), self.next2.as_ref()) else {
+            return 0.0;
+        };
+        let Some(k2) = word_key(s2).filter(|_| s1 == "を") else {
+            return 0.0;
+        };
+        let (Some(ab), Some(bb)) = (b.keys(c, s1), b.keys("", s1)) else {
+            return 0.0;
+        };
+        let (n_ab, n_b) = (ab.get_any("") as f64, bb.get_any("") as f64);
+        let q = if n_b > 0.0 { bb.get_any(k2) as f64 / n_b } else { 0.0 };
+        if n_ab == 0.0 || q == 0.0 {
+            return 0.0;
+        }
+        let (k, cap) = (self.p.key_kappa, self.p.key_cap);
+        ((ab.get_any(k2) as f64 + k * q) / (n_ab + k) / q).ln().clamp(-cap, cap)
     }
 
     /// 話題の手がかり：(語の芯, 近さの重み)。カーソルの前の文章の語と、同じ読みの中のほかの区切りの語（重み 1。前の文章にもあれば重いほう）。
@@ -743,8 +769,14 @@ impl<'a> Scorer<'a> {
                 .filter_map(|&i| word_key(scored.get_index(i).unwrap().0).map(|k| (i, k.to_string())))
                 .collect();
             if nk.len() >= 2 {
-                let w = self.p.w_next;
-                let raw: Vec<f64> = nk.iter().map(|(i, _)| w * self.next_lr(scored.get_index(*i).unwrap().0)).collect();
+                let (w, wk) = (self.p.w_next, self.p.w_key_next);
+                let raw: Vec<f64> = nk
+                    .iter()
+                    .map(|(i, _)| {
+                        let c = scored.get_index(*i).unwrap().0;
+                        w * self.next_lr(c) + wk * self.next_key_lr(c)
+                    })
+                    .collect();
                 let nv = skeleton_avg(&nk, &raw, &p);
                 let nmax = nv.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 // 理由の欄：次の語（次が助詞なら、助詞とその次の語）の前
@@ -1450,6 +1482,43 @@ mod tests {
             let names: Vec<String> = order(p, prev2).into_iter().map(|c| c.0).collect();
             assert_eq!(names, ["取っ", "撮っ", "とっ"]);
         }
+    }
+
+    #[test]
+    fn key_pairs_before_object() {
+        // 一般の文章：感想 を のあとは 書（30 回のうち 30）、乾燥 を のあとは 防。を のあと全体では 書 と 飲 が半分ずつ
+        let mut tri = TriCounts::new();
+        tri.add_key("感想", "を", "書", 30);
+        tri.add_key("乾燥", "を", "防", 20);
+        tri.add_key("本", "を", "書", 5000);
+        tri.add_key("薬", "を", "飲", 5000);
+        let opt = TopicOpts { min_pair: 1, min_lr: 0.0, min_g2: 0.0, top: 1 };
+        let topic = TopicCounts::new().finish(|_| false, opt, 1);
+        let dir = std::env::temp_dir().join(format!("kotonami-keys-next-test-{}", std::process::id()));
+        let path = dir.join("base.tsv");
+        BaseModel::write(&UserModel::new(), &tri, &topic, &path).unwrap();
+        let b = BaseModel::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let sys = SystemDictionary::empty();
+        let conv = Converter::new(&sys, None, Params::default()).with_base(Some(&b));
+        let mut sc = Scorer::new(&conv, None);
+        // かんそう を かく：次の区切りが を、その次が 書く
+        sc.next = Some(("を".to_string(), "を".to_string(), Cls::P));
+        sc.next2 = Some(("かく".to_string(), "書く".to_string()));
+        let q: f64 = 5030.0 / 10050.0;
+        assert_eq!(sc.next_key_lr("感想"), ((30.0 + 50.0 * q) / (30.0 + 50.0) / q).ln());
+        assert!(sc.next_key_lr("感想") > 0.0 && sc.next_key_lr("乾燥") < 0.0);
+        // を の前に出た記録のない候補は中立
+        assert_eq!(sc.next_key_lr("観葉"), 0.0);
+        // その次の語の芯が を のあとに出た記録がない・次が を でない・その次の語に芯がない：使わない
+        sc.next2 = Some(("みる".to_string(), "見る".to_string()));
+        assert_eq!(sc.next_key_lr("感想"), 0.0);
+        sc.next2 = Some(("かく".to_string(), "かく".to_string()));
+        assert_eq!(sc.next_key_lr("感想"), 0.0);
+        sc.next = Some(("が".to_string(), "が".to_string(), Cls::P));
+        sc.next2 = Some(("かく".to_string(), "書く".to_string()));
+        assert_eq!(sc.next_key_lr("感想"), 0.0);
     }
 
     #[test]
