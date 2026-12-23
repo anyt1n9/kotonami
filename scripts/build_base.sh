@@ -10,14 +10,18 @@
 #                  Wikipedia と青空文庫に少ない言い回し（感想を話す）を補う。少ないので、語と組の回数を
 #                  tatoeba_x 倍にして数える（話題の段落としては 1 文を 1 回）。Tatoeba の書き出しは毎週新しくなるので、
 #                  取り直すと結果が少し変わる（同じものから作り直すときは KEEP_SOURCE=1 で残しておく）。
+#              (4) Mozilla Common Voice の日本語の読み上げ用の文（約 1.1 万文・約 30 万字。漢字のない文を除く。
+#                  scripts/commonvoice.py）。日常の話し言葉の短い文。Tatoeba と同じく tatoeba_x 倍にして数える。
+#                  GitHub のリポジトリ common-voice/common-voice の server/data/ja/ を、版と sha256 を決めて取る。
 #   ライセンス : Wiki-40B は CC BY-SA 3.0（元は Wikipedia の記事。作った base.tsv も、人に渡すならこのライセンスで、
 #              出典を書いて渡す。リポジトリには入れない）。青空文庫の著作権の切れた作品は自由に使える（青空文庫収録ファイルの
-#              取り扱い規準）。Tatoeba の文は CC BY 2.0 FR（作者は各文の投稿者）。data/base/LICENSE-wiki40b・SOURCE.txt・
+#              取り扱い規準）。Tatoeba の文は CC BY 2.0 FR（作者は各文の投稿者）。Common Voice の文は CC0 1.0
+#              （パブリックドメイン）。data/base/LICENSE-wiki40b・SOURCE.txt・
 #              AOZORA-WORKS.tsv（使った作品と底本・入力者・校正者）・TATOEBA-CONTRIBUTORS.tsv（投稿者と使った文の数）を消さずに残す。
 #   話題     : Wiki-40B の段落ごとに、同じ読みにほかの語がある語（観賞・鑑賞・干渉）と、同じ段落に出た語の芯の組を数え、
 #              偶然より多く一緒に出る組（観賞 と 熱帯魚）を候補ごとに 50 語まで残す（はじめて書く話題でも文脈で選べるように）。
-#   かかるもの : 取ってくる 約 540MB と 約 900MB と 約 5MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 8 分・メモリ 約 8GB（4 並列）。
-#              メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 94MB。
+#   かかるもの : 取ってくる 約 540MB と 約 900MB と 約 5MB と 約 1MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 9 分・
+#              メモリ 約 8GB（4 並列）。メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 104MB。
 # 先に scripts/fetch_data.sh で辞書を取っておくこと。git・curl・unzip・bunzip2・python3 を使う。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,11 +33,13 @@ key_min=2
 tatoeba_x=4
 # 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
 aozora=0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65
-version="kotonami-base 4: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x min $min + topic g2 + keys min $key_min"
+commonvoice=01974e7488cc8059b63c321e38210b165cfbe892
+version="kotonami-base 4: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x + commonvoice-ja ${commonvoice:0:7} x$tatoeba_x min $min + topic g2 + keys min $key_min"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
 aozora_git=https://github.com/aozorahack/aozorabunko_text
 aozora_csv=https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip
 tatoeba_url=https://downloads.tatoeba.org/exports/per_language/jpn/jpn_sentences_detailed.tsv.bz2
+commonvoice_url=https://raw.githubusercontent.com/common-voice/common-voice/$commonvoice/server/data/ja
 
 if [ "$(cat "$out/VERSION" 2>/dev/null)" = "$version" ] && [ -s "$out/base.tsv" ]; then
   echo "done: $out/base.tsv ($version。作り直すときは data/base/VERSION を消す)"
@@ -83,9 +89,25 @@ bunzip2 -kfc tatoeba.tsv.bz2 > tatoeba.tsv
 python3 -I "$repo/scripts/tatoeba.py" tatoeba.tsv tatoeba.txt "$out/TATOEBA-CONTRIBUTORS.tsv"
 sents=$(wc -l < tatoeba.txt)
 
+# Common Voice：日本語の読み上げ用の文（版を決めて取る。中身が変わっていたら止まる）
+mkdir -p commonvoice
+while read -r sha name; do
+  if ! echo "$sha  commonvoice/$name" | sha256sum -c --quiet >/dev/null 2>&1; then
+    curl -fsSL -o "commonvoice/$name.part" "$commonvoice_url/$name"
+    mv "commonvoice/$name.part" "commonvoice/$name"
+    echo "$sha  commonvoice/$name" | sha256sum -c --quiet
+  fi
+done <<'EOF'
+964acfaa4c6ed0f968fbeb152300ab800bb30fce5b2e4c234201ffb3a971598b  sentence-collector.txt
+97e4f3214c4477c3b6402cd719b784b73c8b7c29968b0f37b2bd8290d68f97ae  yumie-text-1.txt
+EOF
+python3 -I "$repo/scripts/commonvoice.py" commonvoice.txt commonvoice/sentence-collector.txt commonvoice/yumie-text-1.txt
+cv_sents=$(wc -l < commonvoice.txt)
+
 cd "$repo"
 cargo run --release --quiet --bin kotonami-base -- --out "$out/base.tsv" --min "$min" --key-min "$key_min" --threads "$threads" \
-  "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016 --tri "$src/aozora.txt" --weight "$tatoeba_x" "$src/tatoeba.txt"
+  "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016 --tri "$src/aozora.txt" --weight "$tatoeba_x" "$src/tatoeba.txt" \
+  --weight "$tatoeba_x" "$src/commonvoice.txt"
 cp "$src/LICENSE" "$out/LICENSE-wiki40b"
 cat > "$out/SOURCE.txt" <<EOF
 base.tsv は、次の文章から kotonami の scripts/build_base.sh で作った、読みと表記の回数の表です。
@@ -104,14 +126,18 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   書き出し $tatoeba_url（$tatoeba_date に取ったもの、sha256 $tatoeba_sha）から。
   ライセンスは CC BY 2.0 FR（https://creativecommons.org/licenses/by/2.0/fr/）。作者は Tatoeba の投稿者で、
   投稿者と使った文の数は TATOEBA-CONTRIBUTORS.tsv にある（「（持ち主なし）」は、いま投稿者のいない文）。
+  Mozilla Common Voice（https://commonvoice.mozilla.org/）の日本語の読み上げ用の文のうち、漢字を含む $cv_sents 文
+  https://github.com/common-voice/common-voice の $commonvoice の server/data/ja/ の
+  sentence-collector.txt・yumie-text-1.txt から。文は Common Voice の参加者が寄せたもので、CC0 1.0
+  （https://creativecommons.org/publicdomain/zero/1.0/、パブリックドメイン）。
 変更：Wiki-40B は、文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・
 「を」の前の内容語ごとの、あとの語の芯（送りがなを除いた漢字の部分）・辞書にない名詞と、段落ごとに一緒に出た語の芯の組（同じ読みにほかの語がある語について、偶然より多く一緒に出るもの）を数えた。
-Tatoeba は、文を形態素解析して、Wiki-40B と同じものを、回数を $tatoeba_x 倍にして数えた（話題の組は 1 文を 1 段落として 1 回）。
+Tatoeba と Common Voice は、文を形態素解析して、Wiki-40B と同じものを、回数を $tatoeba_x 倍にして数えた（話題の組は 1 文を 1 段落として 1 回）。
 青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
 助詞の前の内容語ごとの表記と、「を」の前の内容語ごとの語の芯だけを数えた。合わせて $min 回より少ないもの
 （語の芯は $key_min 回より少ないもの）を捨てた。
 人に渡すときは、このファイルと LICENSE-wiki40b・AOZORA-WORKS.tsv・TATOEBA-CONTRIBUTORS.tsv を一緒に渡し、CC BY-SA 3.0 で渡してください
-（Tatoeba の文は CC BY 2.0 FR で、作者の表示を残せば CC BY-SA 3.0 の中に入れられる）。
+（Tatoeba の文は CC BY 2.0 FR で、作者の表示を残せば CC BY-SA 3.0 の中に入れられる。Common Voice の文はパブリックドメイン）。
 EOF
 echo "$version" > "$out/VERSION"
 if [ "${KEEP_SOURCE:-0}" != 1 ]; then rm -rf "$src"; fi

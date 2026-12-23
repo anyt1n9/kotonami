@@ -19,10 +19,11 @@
 | `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
 | `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
-| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
+| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba・Common Voice の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
 | `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
 | `scripts/prepare_tests.py` | AI に作ってもらった確かめの文を点検し、1 つにまとめて調べる用と測る用に分ける（下の「AI に作ってもらった文で確かめる」） |
 | `scripts/tatoeba.py` | Tatoeba の書き出しから、漢字を含む日本語の文と、投稿者ごとの文の数を取り出す（`build_base.sh` が使う） |
+| `scripts/commonvoice.py` | Mozilla Common Voice の日本語の読み上げ用の文から、漢字を含む文を取り出す（`build_base.sh` が使う） |
 | `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
 | `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
 | `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録の zip・ライセンスの表示） |
@@ -212,6 +213,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 青空文庫の、著作権の切れた新字新仮名の作品（基礎の記録の、助詞の前の語との組を作る元。GitHub の写しのテキスト版 `aozorahack/aozorabunko_text` を版を決めて取ってきて、作ったら消す） | 著作権の切れた作品は自由に使える（[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)）。作品と、かかわった人がみな著作権フラグ「なし」のものだけを使う。使った作品の作品名・著者・底本・入力者・校正者を `data/base/AOZORA-WORKS.tsv` に残す |
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
 | Tatoeba の日本語の文（基礎の記録の元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
+| Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録の元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録を含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
