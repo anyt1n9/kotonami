@@ -13,6 +13,8 @@
 //! - words : システム辞書にない名詞（例：しょうでんりょく → 省電力）
 //! - 話題  : 同じ読みの語（観賞・鑑賞・干渉）ごとに、同じ段落に偶然より多く出る語の芯（観賞 なら 熱帯魚・水槽）。
 //!   あなたの記録の cooc と同じ数え方（段落ごとの語の芯の組）。はじめて書く話題でも、文脈で候補を選べるように
+//! - 語のベクトル : 同じ段落によく一緒に出る語どうしを近くに置いた、語の芯ごとの短いベクトル（embed.rs）。
+//!   話題の組に残らなかった組（歯石 と 歯医者）も、近さで測れる
 //!
 //! 変換では、あなたの記録がない所だけに、少しだけ効かせる（engine.rs の Params の base_*）。
 //! 話題は、文脈があるときにいつも足す（あなたの記録の話題とは別に。w_base_topic）。
@@ -26,6 +28,7 @@
 //!   n <TAB> 段落の数
 //!   k <TAB> 語の芯 <TAB> その語が出た段落の数
 //!   c <TAB> 語の芯（候補） <TAB> 文脈の語の芯 <TAB> 両方が出た段落の数
+//!   e <TAB> 語の芯 <TAB> ベクトル（1 次元 1 バイトの符号つき整数の並びを base64 にしたもの。どの行も同じ次元）
 //! 文字はすべて 1 本の文字列（pool）にまとめ、鍵は並べて二分探索で引く（システム辞書と同じ）。
 //! 書くときは表ごとに鍵の順（文字のコードの順）に並べる。読むときに並べ替えずに済む（並んでいなければ並べ替える）。
 //! 同じ鍵の中の表記は、数えたときに初めて出た順のまま。
@@ -39,13 +42,14 @@ use anyhow::{bail, Context as _, Result};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::analyze::{Cls, Token};
+use crate::embed::{b64_decode, b64_encode, EmbOpts, EmbTable};
 use crate::text::word_key;
 use crate::user_model::UserModel;
 
-/// ファイルの最初の行。2 で tri の行、3 で話題の行（n・k・c）、4 で芯の組の行（g）が加わった
+/// ファイルの最初の行。2 で tri の行、3 で話題の行（n・k・c）、4 で芯の組の行（g）、5 で語のベクトルの行（e）が加わった
 /// （前の版のファイルも読める。ない表は空として）。
-const HEADER: &str = "# kotonami-base 4";
-const HEADERS_OLD: [&str; 3] = ["# kotonami-base 1", "# kotonami-base 2", "# kotonami-base 3"];
+const HEADER: &str = "# kotonami-base 5";
+const HEADERS_OLD: [&str; 4] = ["# kotonami-base 1", "# kotonami-base 2", "# kotonami-base 3", "# kotonami-base 4"];
 
 #[derive(Clone, Copy)]
 struct Span {
@@ -102,6 +106,11 @@ pub struct BaseModel {
     /// 表記ごとの回数（読み・分類をまたいだ uni の合計。表記の順）と、すべての回数の合計。次の語を見るときに使う
     freq: Vec<(Span, u32)>,
     total: u64,
+    /// 語のベクトル：語の芯 → 行の番号（語の芯の順）、行ごとの値（emb_dim 個ずつ）と長さ
+    emb_dim: usize,
+    emb_keys: Vec<(Span, u32)>,
+    emb_vecs: Vec<i8>,
+    emb_norm: Vec<f64>,
 }
 
 /// 基礎の記録の大きさ。
@@ -121,6 +130,8 @@ pub struct Sizes {
     pub topic_keys: usize,
     /// 話題：候補と文脈の語の組の数
     pub topic_pairs: usize,
+    /// 語のベクトルを持つ語の芯の数
+    pub emb_words: usize,
 }
 
 /// 芯の組を数える助詞。
@@ -322,6 +333,13 @@ impl TopicCounts {
         }
     }
 
+    /// 語のベクトルを作る（embed.rs）。
+    pub fn embed(&self, opt: EmbOpts) -> EmbTable {
+        let strs: Vec<&str> = self.strs.iter().map(String::as_str).collect();
+        let paras: Vec<&[u32]> = self.paras().collect();
+        crate::embed::build(&strs, &paras, opt)
+    }
+
     /// 段落の数。
     pub fn units(&self) -> usize {
         self.ends.len()
@@ -504,6 +522,20 @@ impl BaseModel {
         ctx.binary_search_by(|x| self.str(x.0).cmp(context)).map_or(0, |j| ctx[j].1)
     }
 
+    /// 語のベクトル：語の芯の行の番号（ベクトルがなければ None）。
+    pub fn emb_row(&self, key: &str) -> Option<usize> {
+        let ks = &self.emb_keys;
+        ks.binary_search_by(|x| self.str(x.0).cmp(key)).ok().map(|i| ks[i].1 as usize)
+    }
+
+    /// 語のベクトル：2 つの行の近さ（cos。整数の内積を長さの積で割る）。
+    pub fn emb_cos(&self, a: usize, b: usize) -> f64 {
+        let d = self.emb_dim;
+        let (x, y) = (&self.emb_vecs[a * d..(a + 1) * d], &self.emb_vecs[b * d..(b + 1) * d]);
+        let dot: i32 = x.iter().zip(y).map(|(&p, &q)| p as i32 * q as i32).sum();
+        dot as f64 / (self.emb_norm[a] * self.emb_norm[b])
+    }
+
     pub fn sizes(&self) -> Sizes {
         Sizes {
             readings: self.uni.keys.len(),
@@ -513,6 +545,7 @@ impl BaseModel {
             words: self.words.recs.len(),
             topic_keys: self.topic.targets.len(),
             topic_pairs: self.topic.ctx.len(),
+            emb_words: self.emb_keys.len(),
         }
     }
 
@@ -549,6 +582,23 @@ impl BaseModel {
             let mut f = line.split('\t');
             let mut next = || f.next().with_context(|| format!("基礎の記録の行の形が違います：{line}"));
             let kind = next()?;
+            if kind == "e" {
+                let k = next()?;
+                let v = b64_decode(next()?).with_context(|| format!("語のベクトルが読めません：{line}"))?;
+                if v.is_empty() || (m.emb_dim != 0 && v.len() != m.emb_dim) {
+                    bail!("語のベクトルの次元が違います：{line}");
+                }
+                m.emb_dim = v.len();
+                let sp = intern(&mut seen, &mut m.pool, k);
+                m.emb_keys.push((sp, m.emb_keys.len() as u32));
+                let sq: i32 = v.iter().map(|&b| (b as i8 as i32).pow(2)).sum();
+                if sq == 0 {
+                    bail!("語のベクトルが 0 です：{line}");
+                }
+                m.emb_norm.push((sq as f64).sqrt());
+                m.emb_vecs.extend(v.iter().map(|&b| b as i8));
+                continue;
+            }
             if matches!(kind, "n" | "k" | "c") {
                 let mut sp = |x| intern(&mut seen, &mut m.pool, x);
                 let num = |x: &str| x.parse::<u32>().with_context(|| format!("回数が読めません：{line}"));
@@ -631,6 +681,12 @@ impl BaseModel {
             m.topic.ctx.push((k, c));
         }
         m.topic.df = df;
+        if !m.emb_keys.windows(2).all(|w| st(w[0].0) < st(w[1].0)) {
+            m.emb_keys.sort_unstable_by(|x, y| st(x.0).cmp(st(y.0)));
+            if let Some(w) = m.emb_keys.windows(2).find(|w| st(w[0].0) == st(w[1].0)) {
+                bail!("基礎の記録に同じ語のベクトルが 2 か所あります：{}", st(w[0].0));
+            }
+        }
         // 表記ごとの回数（同じ文字列は同じ Span なので、場所で数える）
         let mut freq: HashMap<u32, (Span, u32)> = HashMap::new();
         for r in &m.uni.recs {
@@ -642,12 +698,14 @@ impl BaseModel {
         m.topic.df.shrink_to_fit();
         m.topic.targets.shrink_to_fit();
         m.topic.ctx.shrink_to_fit();
+        m.emb_keys.shrink_to_fit();
+        m.emb_vecs.shrink_to_fit();
         m.pool.shrink_to_fit();
         Ok(m)
     }
 
-    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri・芯の組、話題の表）。
-    pub fn write(model: &UserModel, tri: &TriCounts, topic: &TopicTable, path: &Path) -> Result<()> {
+    /// 一般の文章から学んだ記録を、基礎の記録のファイルに書く（使うのは model の uni・bi・words と tri・芯の組、話題の表、語のベクトル）。
+    pub fn write(model: &UserModel, tri: &TriCounts, topic: &TopicTable, emb: &EmbTable, path: &Path) -> Result<()> {
         if let Some(d) = path.parent() {
             fs::create_dir_all(d)?;
         }
@@ -709,6 +767,10 @@ impl BaseModel {
             for (t, k, n) in topic.pairs.iter().filter(|x| ok(&x.0) && ok(&x.1)) {
                 writeln!(w, "c\t{t}\t{k}\t{n}")?;
             }
+        }
+        for (k, v) in emb.rows.iter().filter(|x| ok(&x.0) && x.1.len() == emb.dim) {
+            let b: Vec<u8> = v.iter().map(|&x| x as u8).collect();
+            writeln!(w, "e\t{k}\t{}", b64_encode(&b))?;
         }
         w.flush()?;
         Ok(())
@@ -803,7 +865,9 @@ mod tests {
             topic.pairs,
             vec![("観賞".to_string(), "熱帯魚".to_string(), 2), ("鑑賞".to_string(), "映画".to_string(), 2)]
         );
-        BaseModel::write(&m, &tri, &topic, &p).unwrap();
+        let emb =
+            EmbTable { dim: 2, rows: vec![("映画".to_string(), vec![3, 4]), ("鑑賞".to_string(), vec![-4, 3])] };
+        BaseModel::write(&m, &tri, &topic, &emb, &p).unwrap();
         let b = BaseModel::open(&p).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let u = b.uni("さら").unwrap();
@@ -823,8 +887,20 @@ mod tests {
         assert_eq!(b.bi("の", "さら").unwrap().get_any("皿"), 4);
         assert_eq!(
             b.sizes(),
-            Sizes { readings: 3, pairs: 1, triples: 2, words: 1, key_pairs: 4, topic_keys: 2, topic_pairs: 2 }
+            Sizes {
+                readings: 3,
+                pairs: 1,
+                triples: 2,
+                words: 1,
+                key_pairs: 4,
+                topic_keys: 2,
+                topic_pairs: 2,
+                emb_words: 2
+            }
         );
+        // 語のベクトル：(3, 4) と (−4, 3) は直交、自分とは 1
+        let (a, c) = (b.emb_row("映画").unwrap(), b.emb_row("鑑賞").unwrap());
+        assert_eq!((b.emb_cos(a, a), b.emb_cos(a, c), b.emb_row("観賞")), (1.0, 0.0, None));
         // 芯の組：床 を のあと 拭 4・吹 1（2 回より少ないので捨てる）。合計の行も（床 を のあと 5、を のあとの 拭 4）
         let k = b.keys("床", "を").unwrap();
         assert_eq!((k.get_any("拭"), k.get_any("吹"), k.get_any("")), (4, 0, 5));

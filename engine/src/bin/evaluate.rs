@@ -16,6 +16,7 @@
 //! --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。
 //! --reverse：学ぶとき（--train・打ちながら学ぶ）と文脈を作るときに、形態素解析の代わりに辞書を表記から引いて読みをつける
 //! （ブラウザ版と同じ。テストの文章の読みは、いつも形態素解析で作る）。
+//! --variants：正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も正解にした割合を「書き分けを許す」に出す。
 
 use std::fs;
 use std::io::Write;
@@ -44,13 +45,14 @@ struct Args {
     whole: bool,
     alts: bool,
     reverse: bool,
+    variants: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
-    let mut reverse = false;
+    let (mut reverse, mut variants) = (false, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -74,6 +76,7 @@ fn parse_args() -> Result<Args> {
             "--whole" => whole = true,
             "--alts" => alts = true,
             "--reverse" => reverse = true,
+            "--variants" => variants = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -90,6 +93,7 @@ fn parse_args() -> Result<Args> {
         whole,
         alts,
         reverse,
+        variants,
     })
 }
 
@@ -179,6 +183,7 @@ fn main() -> Result<()> {
             &test,
             &with(kv)?,
             online,
+            args.variants,
             label,
             Some(c),
         ));

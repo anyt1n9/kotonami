@@ -20,7 +20,9 @@
 #              AOZORA-WORKS.tsv（使った作品と底本・入力者・校正者）・TATOEBA-CONTRIBUTORS.tsv（投稿者と使った文の数）を消さずに残す。
 #   話題     : Wiki-40B の段落ごとに、同じ読みにほかの語がある語（観賞・鑑賞・干渉）と、同じ段落に出た語の芯の組を数え、
 #              偶然より多く一緒に出る組（観賞 と 熱帯魚）を候補ごとに 50 語まで残す（はじめて書く話題でも文脈で選べるように）。
-#   かかるもの : 取ってくる 約 540MB と 約 900MB と 約 5MB と 約 1MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 9 分・
+#   語のベクトル : 同じ段落の語の芯の組から、語ごとに 32 次元のベクトルを作る（同じ段落によく一緒に出る語どうしが近い。
+#              正の PMI の表を乱択 SVD で縮める。engine/src/embed.rs）。30 段落以上に出た語の分を残す。
+#   かかるもの : 取ってくる 約 540MB と 約 900MB と 約 5MB と 約 1MB（作ったら消す。KEEP_SOURCE=1 で残す）、作る 約 11 分・
 #              メモリ 約 8GB（4 並列）。メモリが足りないときは THREADS=2 などで並列を減らす（結果は同じ）。できる base.tsv は約 104MB。
 # 先に scripts/fetch_data.sh で辞書を取っておくこと。git・curl・unzip・bunzip2・python3 を使う。
 set -euo pipefail
@@ -34,7 +36,9 @@ tatoeba_x=4
 # 形式や数え方を変えたら、ここの印を変える（前に作ったものを作り直させる）
 aozora=0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65
 commonvoice=01974e7488cc8059b63c321e38210b165cfbe892
-version="kotonami-base 4: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x + commonvoice-ja ${commonvoice:0:7} x$tatoeba_x min $min + topic g2 + keys min $key_min"
+emb_dim=32
+emb_min=30
+version="kotonami-base 5: wiki40b-ja-1.3.0 train 0-3 + aozorabunko_text ${aozora:0:7} (tri) + tatoeba-jpn x$tatoeba_x + commonvoice-ja ${commonvoice:0:7} x$tatoeba_x min $min + topic g2 + keys min $key_min + emb $emb_dim min $emb_min"
 url=https://storage.googleapis.com/tfds-data/datasets/wiki40b/ja/1.3.0
 aozora_git=https://github.com/aozorahack/aozorabunko_text
 aozora_csv=https://www.aozora.gr.jp/index_pages/list_person_all_extended_utf8.zip
@@ -106,6 +110,7 @@ cv_sents=$(wc -l < commonvoice.txt)
 
 cd "$repo"
 cargo run --release --quiet --bin kotonami-base -- --out "$out/base.tsv" --min "$min" --key-min "$key_min" --threads "$threads" \
+  --emb-dim "$emb_dim" --emb-min "$emb_min" \
   "$src"/wiki40b-train.tfrecord-0000{0,1,2,3}-of-00016 --tri "$src/aozora.txt" --weight "$tatoeba_x" "$src/tatoeba.txt" \
   --weight "$tatoeba_x" "$src/commonvoice.txt"
 cp "$src/LICENSE" "$out/LICENSE-wiki40b"
@@ -132,6 +137,7 @@ base.tsv は、次の文章から kotonami の scripts/build_base.sh で作っ�
   （https://creativecommons.org/publicdomain/zero/1.0/、パブリックドメイン）。
 変更：Wiki-40B は、文章を形態素解析して、読みごとの表記・直前の語ごとの表記・助詞の前の内容語ごとの表記・
 「を」の前の内容語ごとの、あとの語の芯（送りがなを除いた漢字の部分）・辞書にない名詞と、段落ごとに一緒に出た語の芯の組（同じ読みにほかの語がある語について、偶然より多く一緒に出るもの）を数えた。
+段落ごとに一緒に出た語の芯の組からは、語の芯ごとの $emb_dim 次元のベクトル（同じ段落によく一緒に出る語どうしが近いもの）も作った（$emb_min 段落以上に出た語）。
 Tatoeba と Common Voice は、文を形態素解析して、Wiki-40B と同じものを、回数を $tatoeba_x 倍にして数えた（話題の組は 1 文を 1 段落として 1 回）。
 青空文庫は、題名・記号の説明・底本からあとを除き、ルビと入力者注を消した本文を形態素解析して、
 助詞の前の内容語ごとの表記と、「を」の前の内容語ごとの語の芯だけを数えた。合わせて $min 回より少ないもの

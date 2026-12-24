@@ -73,6 +73,9 @@ class Params:
     base_cap_tri: float = 40.0  # 同上の回数の上限
     w_base_topic: float = 1.0  # 基礎の話題（一般の文章で、文脈の語が候補と同じ段落に偶然より出やすいか）の強さ。0 なら使わない
     base_topic_cap: float = 5.0  # 基礎の話題：1 語の対数比の上限（まれな語どうしの組が強く効きすぎないように）
+    # 語のベクトルの近さ（文脈の語と、同じ段落によく一緒に出る語に近い候補を上げる。基礎の記録の e の行）の強さ。0 なら使わない。
+    # 使うのは、漢字を含む 2 字以上の語の芯の候補が 2 つ以上ベクトルを持ち、いちばん確かな候補もベクトルを持つときだけ
+    w_emb: float = 5.0
     w_next: float = 0.5        # 次の語：一般の文章で、候補のあとに次の区切りの語が出やすいか（対数比）の強さ。0 なら使わない
     next_kappa: float = 50.0   # 次の語：回数の少ない候補を中立に寄せる強さ
     next_cap: float = 3.0      # 次の語：対数比の上限（下限はその負）
@@ -140,6 +143,7 @@ class _Scorer:
         self.next2: Optional[tuple] = None
         self._topic: dict[str, float] = {}
         self._base_topic: dict[str, float] = {}
+        self._emb: dict[str, Optional[float]] = {}
         self._ents: dict[str, list] = {}
 
     def all_entries(self, r: str) -> list:
@@ -264,6 +268,7 @@ class _Scorer:
             self.local = keys
             self._topic.clear()
             self._base_topic.clear()
+            self._emb.clear()
 
     def context_words(self) -> list:
         """話題の手がかり：(語の芯, 近さの重み)。カーソルの前の文章の語と、同じ読みの中のほかの区切りの語（重み 1）。"""
@@ -327,6 +332,24 @@ class _Scorer:
             vals.sort(reverse=True)
             self._base_topic[key] = sum(vals[:3]) / 3.0
         return self._base_topic[key]
+
+    def emb(self, key: str) -> Optional[float]:
+        """語のベクトル：近さの重み × cos(key, 文脈の語) の、上位 3 つの平均（基礎の記録に key のベクトルがなければ None）。
+        話題の組と違って、一緒に出たことのない語どうしも、似た語と一緒に出ていれば近い（歯石 と 歯医者）。"""
+        if key not in self._emb:
+            b = self.base
+            t = b.emb.get(key) if b else None
+            v = None
+            if t is not None:
+                vals = []
+                for ck, w in self.context_words():
+                    c = b.emb.get(ck) if ck != key else None
+                    if c is not None:
+                        vals.append(w * BaseModel.emb_cos(t, c))
+                vals.sort(reverse=True)
+                v = sum(vals[:3]) / 3.0
+            self._emb[key] = v
+        return self._emb[key]
 
     def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict) -> None:
         """表記：ひらがなの候補と漢字の候補のあいだで確率を移す。
@@ -488,6 +511,18 @@ class _Scorer:
             # 話題は、あなたの記録の分と基礎の分を重みをつけて足したもの
             t = {s: self.p.w_topic * self.topic(k) for s, k in keyed.items()}
             raw = {s: self.p.w_base_topic * self.base_topic(k) for s, k in keyed.items()}
+            if self.p.w_emb:
+                # 語のベクトル：ベクトルのある候補の近さの平均からの差を足す（ベクトルのない候補は平均と同じ、つまり 0）。
+                # かな・カタカナの候補（熊 と クマ）は同じ語の書き方の違いなので、近さでは比べない。
+                # 1 字の語の芯（取・撮）はいろいろな語の一部なのでベクトルがぼやける。これも比べない。
+                # いちばん確かな候補にベクトルがなければ使わない（測れない答えを、測れる候補どうしの差でひっくり返さない）
+                ev = {s: (self.emb(k) if len(k) >= 2 and has_kanji(s) else None) for s, k in keyed.items()}
+                have = [e for e in ev.values() if e is not None]
+                top = max(p, key=p.get)
+                if len(have) >= 2 and ev.get(top) is not None:
+                    mean = sum(have) / len(have)
+                    for s, e in ev.items():
+                        raw[s] += self.p.w_emb * ((mean if e is None else e) - mean)
             # 送りがなだけが違う候補（受け付け・受付）は同じ語の書き方の違いなので、どちらで書くかは基礎の話題では決めない。
             # 骨組みが同じ候補どうしは、基礎の話題を確率の重みで平均したものにする
             b = skeleton_avg(keyed, raw, p)

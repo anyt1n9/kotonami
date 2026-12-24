@@ -64,7 +64,7 @@ fn main() -> Result<()> {
             let mut m = best.clone();
             m.insert(k.into(), serde_json::json!(v));
             let p: Params = serde_json::from_value(serde_json::Value::Object(m))?;
-            let r = run(&sysdict, &mut analyzer, None, base.as_ref(), Some(&user), &dev, &p, false, "C", None);
+            let r = run(&sysdict, &mut analyzer, None, base.as_ref(), Some(&user), &dev, &p, false, false, "C", None);
             res.push((r.exact_pct, r.char_pct, v));
         }
         // 完全一致、文字の正解率、値の大きい順（tune.py と同じ）

@@ -17,6 +17,7 @@
 pub mod analyze;
 pub mod base;
 pub mod dictionary;
+pub mod embed;
 pub mod engine;
 #[cfg(feature = "sudachi")]
 pub mod eval;

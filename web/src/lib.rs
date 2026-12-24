@@ -182,7 +182,7 @@ impl State {
                 let s = self.base.as_ref().unwrap().sizes();
                 return Ok(json!({"base": {
                     "readings": s.readings, "pairs": s.pairs, "triples": s.triples,
-                    "topic_keys": s.topic_keys, "topic_pairs": s.topic_pairs
+                    "topic_keys": s.topic_keys, "topic_pairs": s.topic_pairs, "emb_words": s.emb_words
                 }}));
             }
             _ => bail!("知らないデータの種類です：{kind}"),

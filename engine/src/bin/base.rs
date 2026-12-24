@@ -1,7 +1,8 @@
 //! 一般の文章から、基礎の記録（多くの人の書き方）を作る。
 //!
 //! 使い方：kotonami-base --out data/base/base.tsv [--min 5] [--key-min 2] [--threads 4]
-//!         [--topic-min 5] [--topic-lr 1.0] [--topic-g2 20] [--topic-top 50] 文章 … [--tri 文章 …] [--weight N 文章 …]
+//!         [--topic-min 5] [--topic-lr 1.0] [--topic-g2 20] [--topic-top 50] [--emb-dim 32] [--emb-min 30]
+//!         文章 … [--tri 文章 …] [--weight N 文章 …]
 //! 文章は、1 行 1 段落のテキストか、Wiki-40B の TFRecord（名前に .tfrecord を含むもの。scripts/build_base.sh が取ってくる）。
 //! あなたの記録と同じ数え方で数え（読みごとの表記・直前の語ごとの表記・辞書にない名詞）、助詞のあとの語は
 //! その前の内容語・助詞との組でも数える（読みごとの表記と、「を」のあとは語の芯ごとにも）。min 回より少ないものは捨てる
@@ -13,6 +14,8 @@
 //! 話題の基礎：同じ読みにほかの語がある語（観賞・鑑賞・干渉）ごとに、同じ段落に偶然より多く出る語の芯を、
 //! 両方が出た段落が --topic-min 以上・対数比が --topic-lr 以上・対数尤度比 G² が --topic-g2 以上のものから、
 //! G² の大きい順に --topic-top 語まで残す（--tri の文章は使わない）。
+//! 語のベクトル：話題と同じ段落の語の芯から --emb-dim 次元のベクトルを作り、--emb-min 以上の段落に出た語のものを残す
+//! （embed.rs。--emb-dim 0 なら作らない）。
 
 use std::collections::HashSet;
 use std::fs;
@@ -22,6 +25,7 @@ use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::{Analyzer, Unit};
 use kotonami_engine::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
 use kotonami_engine::dictionary::SystemDictionary;
+use kotonami_engine::embed::EmbOpts;
 use kotonami_engine::text::{sentences, splitlines, word_key};
 use kotonami_engine::user_model::UserModel;
 use kotonami_engine::{data_dir, mozc_dir, sudachi_dic};
@@ -164,6 +168,7 @@ fn main() -> Result<()> {
     let mut key_min = 2u32;
     let mut weighted: Vec<(u32, PathBuf)> = Vec::new();
     let mut topt = TopicOpts { min_pair: 5, min_lr: 1.0, min_g2: 20.0, top: 50 };
+    let mut eopt = EmbOpts::default();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -183,6 +188,8 @@ fn main() -> Result<()> {
             "--topic-lr" => topt.min_lr = it.next().context("--topic-lr のあとに数がありません")?.parse()?,
             "--topic-g2" => topt.min_g2 = it.next().context("--topic-g2 のあとに数がありません")?.parse()?,
             "--topic-top" => topt.top = it.next().context("--topic-top のあとに数がありません")?.parse()?,
+            "--emb-dim" => eopt.dim = it.next().context("--emb-dim のあとに数がありません")?.parse()?,
+            "--emb-min" => eopt.out_df = it.next().context("--emb-min のあとに数がありません")?.parse()?,
             s if s.starts_with("--") => bail!("知らない引数です：{s}"),
             _ => files.push(PathBuf::from(a)),
         }
@@ -275,11 +282,13 @@ fn main() -> Result<()> {
     base.prune(min);
     tri.prune(min, key_min);
     let targets = topic_targets(&base, topt.min_pair);
-    let topic = topic.finish(|k| targets.contains(k), topt, 8);
-    BaseModel::write(&base, &tri, &topic, &out)?;
+    let table = topic.finish(|k| targets.contains(k), topt, 8);
+    let emb = topic.embed(eopt);
+    drop(topic);
+    BaseModel::write(&base, &tri, &table, &emb, &out)?;
     let z = BaseModel::open(&out)?.sizes();
     eprintln!(
-        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）・芯の組 {}（{key_min} 回以上）・話題 {} 語 {} 組（段落 {}）",
+        "{}：読み {}・直前の語との組 {}・助詞の前の語との組 {}・辞書にない名詞 {}（{min} 回以上）・芯の組 {}（{key_min} 回以上）・話題 {} 語 {} 組（段落 {}）・語のベクトル {} 語（{} 次元）",
         out.display(),
         z.readings,
         z.pairs,
@@ -288,7 +297,9 @@ fn main() -> Result<()> {
         z.key_pairs,
         z.topic_keys,
         z.topic_pairs,
-        topic.units
+        table.units,
+        z.emb_words,
+        emb.dim
     );
     Ok(())
 }

@@ -414,7 +414,7 @@ mod tests {
         let topic = TopicCounts::new().finish(|_| false, opt, 1);
         let dir = std::env::temp_dir().join(format!("kotonami-reverse-test-{}", std::process::id()));
         let path = dir.join("base.tsv");
-        BaseModel::write(&m, &TriCounts::new(), &topic, &path).unwrap();
+        BaseModel::write(&m, &TriCounts::new(), &topic, &crate::embed::EmbTable::default(), &path).unwrap();
         let b = BaseModel::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let r = Reader::new(&sys, &idx, Some(&b));

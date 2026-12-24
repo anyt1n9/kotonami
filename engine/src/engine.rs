@@ -125,6 +125,9 @@ pub struct Params {
     pub w_base_topic: f64,
     /// 基礎の話題：1 語の対数比の上限（まれな語どうしの組が強く効きすぎないように）
     pub base_topic_cap: f64,
+    /// 語のベクトルの近さ（文脈の語と、同じ段落によく一緒に出る語に近い候補を上げる。base.rs の e の行）の強さ。0 なら使わない。
+    /// 使うのは、漢字を含む 2 字以上の語の芯の候補が 2 つ以上ベクトルを持ち、いちばん確かな候補もベクトルを持つときだけ
+    pub w_emb: f64,
     /// 次の語：一般の文章で、候補のあとに次の区切りの語が出やすいか（対数比）の強さ。0 なら使わない
     pub w_next: f64,
     /// 次の語：回数の少ない候補を中立に寄せる強さ
@@ -181,6 +184,7 @@ impl Default for Params {
             base_cap_tri: 40.0,
             w_base_topic: 1.0,
             base_topic_cap: 5.0,
+            w_emb: 5.0,
             w_next: 0.5,
             next_kappa: 50.0,
             next_cap: 3.0,
@@ -290,6 +294,7 @@ struct Scorer<'a> {
     next2: Option<(String, String)>,
     topic_cache: HashMap<String, f64>,
     base_topic_cache: HashMap<String, f64>,
+    emb_cache: HashMap<String, Option<f64>>,
     ents_cache: HashMap<String, Rc<Vec<Ent<'a>>>>,
 }
 
@@ -313,6 +318,7 @@ impl<'a> Scorer<'a> {
             next2: None,
             topic_cache: HashMap::new(),
             base_topic_cache: HashMap::new(),
+            emb_cache: HashMap::new(),
             ents_cache: HashMap::new(),
         }
     }
@@ -415,6 +421,7 @@ impl<'a> Scorer<'a> {
             self.local = keys;
             self.topic_cache.clear();
             self.base_topic_cache.clear();
+            self.emb_cache.clear();
         }
     }
 
@@ -565,6 +572,27 @@ impl<'a> Scorer<'a> {
         vals.sort_by(|a, b| b.partial_cmp(a).unwrap());
         let v = py_sum(vals.iter().take(3).copied()) / 3.0;
         self.base_topic_cache.insert(key.to_string(), v);
+        v
+    }
+
+    /// 語のベクトル：近さの重み × cos(key, 文脈の語) の、上位 3 つの平均（基礎の記録に key のベクトルがなければ None）。
+    /// 話題の組と違って、一緒に出たことのない語どうしも、似た語と一緒に出ていれば近い（歯石 と 歯医者）。
+    fn emb(&mut self, key: &str) -> Option<f64> {
+        if let Some(&v) = self.emb_cache.get(key) {
+            return v;
+        }
+        let words = self.context_words();
+        let v = self.base.and_then(|b| {
+            let t = b.emb_row(key)?;
+            let mut vals: Vec<f64> = words
+                .iter()
+                .filter(|x| x.0 != key)
+                .filter_map(|&(ck, w)| Some(w * b.emb_cos(t, b.emb_row(ck)?)))
+                .collect();
+            vals.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            Some(py_sum(vals.iter().take(3).copied()) / 3.0)
+        });
+        self.emb_cache.insert(key.to_string(), v);
         v
     }
 
@@ -803,7 +831,37 @@ impl<'a> Scorer<'a> {
             let (wt, wb) = (self.p.w_topic, self.p.w_base_topic);
             // 話題は、あなたの記録の分と基礎の分を重みをつけて足したもの
             let tv: Vec<f64> = keyed.iter().map(|(_, k)| wt * self.topic(k)).collect();
-            let raw: Vec<f64> = keyed.iter().map(|(_, k)| wb * self.base_topic(k)).collect();
+            let mut raw: Vec<f64> = keyed.iter().map(|(_, k)| wb * self.base_topic(k)).collect();
+            if self.p.w_emb != 0.0 {
+                // 語のベクトル：ベクトルのある候補の近さの平均からの差を足す（ベクトルのない候補は平均と同じ、つまり 0）。
+                // かな・カタカナの候補（熊 と クマ）は同じ語の書き方の違いなので、近さでは比べない。
+                // 1 字の語の芯（取・撮）はいろいろな語の一部なのでベクトルがぼやける。これも比べない。
+                // いちばん確かな候補にベクトルがなければ使わない（測れない答えを、測れる候補どうしの差でひっくり返さない）
+                let ev: Vec<Option<f64>> = keyed
+                    .iter()
+                    .map(|(i, k)| {
+                        let s = scored.get_index(*i).unwrap().0;
+                        if k.chars().count() >= 2 && has_kanji(s) {
+                            self.emb(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let have: Vec<f64> = ev.iter().flatten().copied().collect();
+                let mut top = 0;
+                for i in 1..p.len() {
+                    if p[i] > p[top] {
+                        top = i;
+                    }
+                }
+                if have.len() >= 2 && keyed.iter().zip(&ev).any(|((i, _), e)| *i == top && e.is_some()) {
+                    let mean = py_sum(have.iter().copied()) / have.len() as f64;
+                    for (x, e) in raw.iter_mut().zip(&ev) {
+                        *x += self.p.w_emb * (e.unwrap_or(mean) - mean);
+                    }
+                }
+            }
             // 送りがなだけが違う候補（受け付け・受付）は同じ語の書き方の違いなので、どちらで書くかは基礎の話題では決めない。
             // 骨組みが同じ候補どうしは、基礎の話題を確率の重みで平均したものにする
             let bv = skeleton_avg(&keyed, &raw, &p);
@@ -1372,7 +1430,7 @@ mod tests {
         let topic = TopicCounts::new().finish(|_| false, opt, 1);
         let dir = std::env::temp_dir().join(format!("kotonami-backoff-test-{}", std::process::id()));
         let p = dir.join("base.tsv");
-        BaseModel::write(&UserModel::new(), &tri, &topic, &p).unwrap();
+        BaseModel::write(&UserModel::new(), &tri, &topic, &crate::embed::EmbTable::default(), &p).unwrap();
         let b = BaseModel::open(&p).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         // 辞書の 1 語（お土産・朝から雨）は、漢字かカタカナで始まる後ろの部分で探す
@@ -1408,7 +1466,7 @@ mod tests {
         let topic = TopicCounts::new().finish(|_| false, opt, 1);
         let dir = std::env::temp_dir().join(format!("kotonami-seglm-test-{}", std::process::id()));
         let path = dir.join("base.tsv");
-        BaseModel::write(&m, &tri, &topic, &path).unwrap();
+        BaseModel::write(&m, &tri, &topic, &crate::embed::EmbTable::default(), &path).unwrap();
         let b = BaseModel::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -1452,7 +1510,7 @@ mod tests {
         let topic = TopicCounts::new().finish(|_| false, opt, 1);
         let dir = std::env::temp_dir().join(format!("kotonami-keys-test-{}", std::process::id()));
         let path = dir.join("base.tsv");
-        BaseModel::write(&UserModel::new(), &tri, &topic, &path).unwrap();
+        BaseModel::write(&UserModel::new(), &tri, &topic, &crate::embed::EmbTable::default(), &path).unwrap();
         let b = BaseModel::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -1496,7 +1554,7 @@ mod tests {
         let topic = TopicCounts::new().finish(|_| false, opt, 1);
         let dir = std::env::temp_dir().join(format!("kotonami-keys-next-test-{}", std::process::id()));
         let path = dir.join("base.tsv");
-        BaseModel::write(&UserModel::new(), &tri, &topic, &path).unwrap();
+        BaseModel::write(&UserModel::new(), &tri, &topic, &crate::embed::EmbTable::default(), &path).unwrap();
         let b = BaseModel::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
