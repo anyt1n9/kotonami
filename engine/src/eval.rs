@@ -14,6 +14,7 @@ use crate::analyze::{Analyzer, Token, Unit};
 use crate::base::BaseModel;
 use crate::dictionary::SystemDictionary;
 use crate::engine::{Context, Converter, Params};
+use crate::reverse::Reader;
 use crate::text::{has_kanji, last_chars, sentences, splitlines};
 use crate::user_model::{prev_marker, UserModel};
 
@@ -215,10 +216,12 @@ pub type Collect = IndexMap<(String, String), IndexMap<String, String>>;
 
 /// 1 つの条件で、すべての句を変換して数える。online なら 1 行打ち終わるたびにその行を覚える。
 /// base は基礎の記録、start はあなたの記録（変換の前に学んだもの。打ちながら学ぶときは、この写しに足していく）。
+/// reader があれば、文脈と打ちながら学ぶのに、形態素解析の代わりに辞書を表記から引いたものを使う（ブラウザ版と同じ）。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     sysdict: &SystemDictionary,
     analyzer: &mut Analyzer,
+    reader: Option<&Reader>,
     base: Option<&BaseModel>,
     start: Option<&UserModel>,
     test: &[(Vec<Item>, String)],
@@ -234,10 +237,10 @@ pub fn run(
         {
             let conv = Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base);
             for it in items {
-                let ctx = if params.use_context && user.is_some() {
-                    Some(Context::from_text(&it.context, analyzer, params.context_chars))
-                } else {
-                    None
+                let ctx = match (params.use_context && user.is_some(), reader) {
+                    (false, _) => None,
+                    (true, Some(r)) => Some(r.context(&it.context, params.context_chars)),
+                    (true, None) => Some(Context::from_text(&it.context, analyzer, params.context_chars)),
                 };
                 let out = conv.convert_text(&it.reading, ctx.as_ref(), it.prev);
                 n += 1;
@@ -255,7 +258,12 @@ pub fn run(
         }
         if online {
             if let Some(u) = user.as_mut() {
-                u.learn_text(line, analyzer, sysdict);
+                match reader {
+                    Some(r) => {
+                        r.learn_text(u, line);
+                    }
+                    None => u.learn_text(line, analyzer, sysdict),
+                }
             }
         }
     }

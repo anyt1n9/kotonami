@@ -3,6 +3,7 @@
 //! - [`dictionary`]：システム辞書（Mozc のオープンソース版）と、品詞どうしのつながりのコスト
 //! - [`base`]：基礎の記録（一般の文章から学んだ、多くの人の書き方）
 //! - [`analyze`]：文章を読みと表記に分ける（Sudachi）
+//! - [`reverse`]：辞書を表記から引いて、文章に読みをつける（形態素解析の代わり。ブラウザ版が自分の文章から学ぶ）
 //! - [`user_model`]：あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す
 //! - [`engine`]：変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換
 //! - [`eval`]：精度を測る
@@ -20,6 +21,7 @@ pub mod engine;
 #[cfg(feature = "sudachi")]
 pub mod eval;
 mod pytables;
+pub mod reverse;
 pub mod romaji;
 pub mod text;
 pub mod user_model;

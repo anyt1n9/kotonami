@@ -40,6 +40,13 @@ struct ReadingRec {
     count: u32,
 }
 
+/// 表記から語を引くための索引（語の番号を表記の順に並べたもの。約 5MB）。自分の文章に読みをつけるときに作る（reverse）。
+pub struct SurfaceIndex {
+    order: Vec<u32>,
+    /// 網に並べる表記の長さの上限（字）
+    pub max_chars: usize,
+}
+
 pub struct SystemDictionary {
     pool: String,
     readings: Vec<ReadingRec>,
@@ -188,6 +195,35 @@ impl SystemDictionary {
             rid: e.rid,
             cost: e.cost as i32,
         })
+    }
+
+    fn entry_surface(&self, i: usize) -> &str {
+        let e = &self.entries[i];
+        &self.pool[e.off as usize..e.off as usize + e.len as usize]
+    }
+
+    /// 表記から引くための索引を作る（約 130 万語を並べ替える）。
+    pub fn surface_index(&self) -> SurfaceIndex {
+        let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
+        order.sort_by(|&a, &b| self.entry_surface(a as usize).cmp(self.entry_surface(b as usize)).then(a.cmp(&b)));
+        let longest = order.iter().map(|&i| self.entry_surface(i as usize).chars().count()).max().unwrap_or(1);
+        SurfaceIndex { order, max_chars: longest.min(self.max_key_len) }
+    }
+
+    /// 表記が surface の語を、(読み, 語) で返す。同じ表記のなかは、辞書の並び（読みの順、読みごとにコストの小さい順）。
+    pub fn lookup_surface<'a>(&'a self, index: &SurfaceIndex, surface: &str) -> Vec<(&'a str, Entry<'a>)> {
+        let lo = index.order.partition_point(|&i| self.entry_surface(i as usize) < surface);
+        index.order[lo..]
+            .iter()
+            .map(|&i| i as usize)
+            .take_while(|&i| self.entry_surface(i) == surface)
+            .map(|i| {
+                let k = self.readings.partition_point(|r| r.first as usize <= i) - 1;
+                let e = &self.entries[i];
+                let entry = Entry { surface: self.entry_surface(i), lid: e.lid, rid: e.rid, cost: e.cost as i32 };
+                (self.reading_str(&self.readings[k]), entry)
+            })
+            .collect()
     }
 
     pub fn has(&self, reading: &str, surface: &str) -> bool {

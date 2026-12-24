@@ -36,15 +36,15 @@ pub fn strip(s: &str) -> &str {
     s.trim_matches(is_space)
 }
 
-fn is_hira(c: char) -> bool {
+pub(crate) fn is_hira(c: char) -> bool {
     matches!(c, '\u{3041}'..='\u{3096}' | '\u{309D}' | '\u{309E}' | '\u{30FC}')
 }
 
-fn is_kata(c: char) -> bool {
+pub(crate) fn is_kata(c: char) -> bool {
     matches!(c, '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FE}')
 }
 
-fn is_ja(c: char) -> bool {
+pub(crate) fn is_ja(c: char) -> bool {
     matches!(c,
         '\u{3041}'..='\u{3096}' | '\u{309D}' | '\u{309E}' | '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FE}'
         | '\u{3005}' | '\u{3006}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')

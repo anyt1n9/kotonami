@@ -14,6 +14,8 @@
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 //! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
 //! --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。
+//! --reverse：学ぶとき（--train・打ちながら学ぶ）と文脈を作るときに、形態素解析の代わりに辞書を表記から引いて読みをつける
+//! （ブラウザ版と同じ。テストの文章の読みは、いつも形態素解析で作る）。
 
 use std::fs;
 use std::io::Write;
@@ -25,6 +27,7 @@ use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run, Collect};
+use kotonami_engine::reverse::Reader;
 use kotonami_engine::user_model::UserModel;
 use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
 
@@ -40,12 +43,14 @@ struct Args {
     docs: bool,
     whole: bool,
     alts: bool,
+    reverse: bool,
 }
 
 fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
+    let mut reverse = false;
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -68,6 +73,7 @@ fn parse_args() -> Result<Args> {
             "--docs" => docs = true,
             "--whole" => whole = true,
             "--alts" => alts = true,
+            "--reverse" => reverse = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -83,6 +89,7 @@ fn parse_args() -> Result<Args> {
         docs,
         whole,
         alts,
+        reverse,
     })
 }
 
@@ -113,10 +120,17 @@ fn main() -> Result<()> {
         }
         None => eprintln!("基礎の記録：使わない"),
     }
+    let index = args.reverse.then(|| sysdict.surface_index());
+    let reader = index.as_ref().map(|i| Reader::new(&sysdict, i, base.as_ref()));
     let mut user = UserModel::new();
     for p in &args.train {
         let text = fs::read_to_string(p).with_context(|| format!("{} を読めません", p.display()))?;
-        user.learn_text(&text, &mut analyzer, &sysdict);
+        match &reader {
+            Some(r) => {
+                r.learn_text(&mut user, &text);
+            }
+            None => user.learn_text(&text, &mut analyzer, &sysdict),
+        }
     }
     if let Some(p) = &args.save_model {
         user.save(p)?;
@@ -156,7 +170,18 @@ fn main() -> Result<()> {
             continue;
         }
         let u = mine.map(|m| if m { &user } else { &empty });
-        rows.push(run(&sysdict, &mut analyzer, base.as_ref(), u, &test, &with(kv)?, online, label, Some(c)));
+        rows.push(run(
+            &sysdict,
+            &mut analyzer,
+            reader.as_ref(),
+            base.as_ref(),
+            u,
+            &test,
+            &with(kv)?,
+            online,
+            label,
+            Some(c),
+        ));
     }
     for row in &rows {
         println!("{}", serde_json::to_string(row)?);

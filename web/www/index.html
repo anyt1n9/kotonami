@@ -78,6 +78,8 @@ label.sw input{width:20px;height:20px;accent-color:var(--ai)}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .row input[type=text]{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);flex:1 1 140px}
 .note{font-size:14px;color:var(--sub);margin:8px 0 0}
+textarea{display:block;width:100%;min-height:110px;font:inherit;font-size:16px;line-height:1.6;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);resize:vertical}
+textarea:focus-visible{outline:3px solid var(--shu);outline-offset:2px}
 @media(max-width:600px){
   .wrap{padding:0 14px}
   h1{font-size:32px}
@@ -148,12 +150,22 @@ footer .wrap{padding-block:16px 28px}
       <p class="note">学習はこのブラウザの中に保存します（ブラウザの設定によっては保存されません）。書き出したファイルは、パソコン版の kotonami-try の --model でも使えます。</p>
     </section>
     <section>
+      <h2>自分の文章から学ぶ</h2>
+      <textarea id="learnText" placeholder="自分で書いた文章を貼り付けてください" aria-label="学ばせる文章"></textarea>
+      <div class="row">
+        <button id="bLearnText">貼り付けた文章から学ぶ</button>
+        <label class="file">ファイルから学ぶ<input type="file" id="learnFile" accept=".txt,.md,.markdown,text/plain,text/markdown" multiple></label>
+        <button id="bUnlearn" disabled>最後の読み込みを取り消す</button>
+      </div>
+      <p class="note">以前に書いた文章（.txt・.md。UTF-8 か Shift_JIS）を読ませると、その書き方（区切り・漢字かかな・一緒に使う語）と話題を覚えて、はじめから候補の上に出します。文章は、このブラウザの中で辞書を引いて語と読みに分けるだけで、文章そのものは保存せず、どこへも送りません。自分で書いた文章を使ってください（覚えるのは、読ませた文章の書き方です）。</p>
+    </section>
+    <section>
       <h2>文章</h2>
       <div class="row"><button id="bCopy">文章をコピー</button><button id="bClear">文章を消す</button></div>
     </section>
     <section>
       <h2>このページについて</h2>
-      <p class="note">変換は、このページが読み込んだエンジン（WebAssembly）と辞書で、ブラウザの中だけで行います。打った文章・学習をどこかへ送ることはありません。ブラウザ版は形態素解析を入れていないので、自分の文章のファイルから学ぶことはできず、確定した変換からだけ学びます。区切りの長さを変えることも、まだできません。</p>
+      <p class="note">変換は、このページが読み込んだエンジン（WebAssembly）と辞書で、ブラウザの中だけで行います。打った文章・学習をどこかへ送ることはありません。ブラウザ版は形態素解析を入れていないので、自分の文章から学ぶときは、辞書を表記から引いて語と読みに分けます（パソコン版の形態素解析より、読みを少し間違えやすい）。区切りの長さを変えることも、まだできません。</p>
       <p class="note">辞書：Mozc のオープンソース版の辞書（BSD-3-Clause。IPAdic・沖縄辞書を含む。<a href="licenses/mozc-LICENSE.txt">LICENSE</a>・<a href="licenses/mozc-README.txt">README</a>）。<br>
       基礎の記録：Wiki-40B（Wikipedia の記事、CC BY-SA 3.0）と青空文庫の著作権の切れた作品と Tatoeba の日本語の文（CC BY 2.0 FR）と Mozilla Common Voice の日本語の文（CC0）から数えた表。ブラウザ版はさらに回数の少ない行を捨てたもの。CC BY-SA 3.0（<a href="licenses/base-SOURCE.txt">出典と変更</a>・<a href="licenses/base-LICENSE-wiki40b.txt">ライセンス</a>・<a href="licenses/base-AOZORA-WORKS.txt">使った作品と入力者・校正者</a>・<a href="licenses/base-TATOEBA-CONTRIBUTORS.txt">Tatoeba の投稿者</a>）。<br>
       エンジンの部品：<a href="licenses/engine-THIRD-PARTY.txt">ライセンスの一覧</a>。ソース：<a href="https://github.com/anyt1n9/kotonami">github.com/anyt1n9/kotonami</a></p>

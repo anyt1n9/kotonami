@@ -1,7 +1,8 @@
 //! kotonami のブラウザ版：エンジンを WebAssembly にして、ページ（www/app.js）から JSON の命令で使う。
 //!
-//! 形態素解析（Sudachi）は大きすぎるので入れない。学ぶのは、確定した変換の結果（区切り・表記・品詞）からだけ。
-//! 文脈（話題・文書に既出）も、この段落で確定した語から作る。打った文章も学習も、ブラウザの外には出ない。
+//! 形態素解析（Sudachi）は大きすぎるので入れない。学ぶのは、確定した変換の結果（区切り・表記・品詞）と、
+//! 貼り付けた・選んだ自分の文章（辞書を表記から引いて語と読みに分ける。reverse.rs）から。
+//! 文脈（話題・文書に既出）は、この段落で確定した語から作る。打った文章も学習も、ブラウザの外には出ない。
 //!
 //! ページとのやりとり（wasm32 の関数。文字は UTF-8）：
 //! - `kn_alloc(len) -> ptr`：len バイトの置き場を作る（中身は 0）。ページが書き込んで、次の関数に渡す
@@ -15,8 +16,9 @@ use std::collections::HashSet;
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::base::BaseModel;
-use kotonami_engine::dictionary::SystemDictionary;
+use kotonami_engine::dictionary::{SurfaceIndex, SystemDictionary};
 use kotonami_engine::engine::{Candidate, Context, Converter, Params, Segment};
+use kotonami_engine::reverse::Reader;
 use kotonami_engine::romaji::{leftover, to_kana};
 use kotonami_engine::text::has_kanji;
 use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, UserModel, BOS, NUM};
@@ -26,6 +28,8 @@ use serde_json::{json, Value};
 const N_CANDS: usize = 27;
 /// 予測変換で返す数。
 const N_PRED: usize = 6;
+/// 一度に学ばせる文章の大きさの上限（バイト。ページが行の切れ目で分けて渡す）。
+const MAX_TEXT: usize = 4 << 20;
 
 /// 確定した 1 区切り（候補から選んだもの）。
 #[derive(Clone)]
@@ -67,6 +71,10 @@ struct State {
     last_pred: Vec<(Candidate, String)>,
     /// 前回の保存から学習が変わったか
     dirty: bool,
+    /// 辞書を表記から引く索引（はじめて文章から学ぶときに作る）
+    index: Option<SurfaceIndex>,
+    /// 最後に文章から学ぶ前の学習（その読み込みを取り消すときに戻す）
+    text_snap: Option<UserModel>,
 }
 
 thread_local! {
@@ -380,6 +388,27 @@ impl State {
                 self.push(text.clone(), text.clone(), Vec::new())?;
                 json!({"text": text})
             }
+            "learn_text" => {
+                // 自分の文章から学ぶ。begin：1 回の読み込みの始め（取り消すときは、ここまで戻す）
+                let text = s("text");
+                if text.len() > MAX_TEXT {
+                    bail!("一度に渡す文章が大きすぎます");
+                }
+                if cmd["begin"].as_bool().unwrap_or(false) {
+                    self.forget_para_learning();
+                    self.text_snap = Some(self.user.clone());
+                }
+                let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
+                let index = self.index.get_or_insert_with(|| sys.surface_index());
+                let n = Reader::new(sys, index, self.base.as_ref()).learn_text(&mut self.user, text);
+                self.dirty = true;
+                json!({"sentences": n})
+            }
+            "unlearn_text" => {
+                self.user = self.text_snap.take().context("取り消せる読み込みがありません")?;
+                self.forget_para_learning();
+                json!({"stats": self.user.stats()})
+            }
             "undo" => self.undo()?,
             "newpara" => {
                 self.close_para();
@@ -402,6 +431,7 @@ impl State {
             "import" => {
                 let m = UserModel::from_json(s("model").as_bytes()).context("学習のファイルとして読めません")?;
                 self.user = m;
+                self.text_snap = None;
                 self.forget_para_learning();
                 self.dirty = false;
                 json!({"stats": self.user.stats()})
@@ -412,18 +442,22 @@ impl State {
                     bail!("消す語がありません");
                 }
                 let n = self.user.forget(w);
-                if let Some(snap) = self.snap.as_mut() {
-                    snap.forget(w);
+                for m in [self.snap.as_mut(), self.text_snap.as_mut()].into_iter().flatten() {
+                    m.forget(w);
                 }
                 self.dirty = true;
                 json!({"removed": n})
             }
             "reset" => {
                 self.user = UserModel::new();
+                self.text_snap = None;
                 self.forget_para_learning();
                 json!({"stats": self.user.stats()})
             }
-            "stats" => json!({"stats": self.user.stats(), "dirty": self.dirty, "para": self.para.len()}),
+            "stats" => json!({
+                "stats": self.user.stats(), "dirty": self.dirty, "para": self.para.len(),
+                "text_undo": self.text_snap.is_some()
+            }),
             _ => bail!("知らない命令です：{name}"),
         })
     }

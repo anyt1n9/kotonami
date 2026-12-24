@@ -236,9 +236,10 @@ function say(t) { $('msg').textContent = t || ''; }
 
 function stats() {
   if (!ready) return;
-  const s = call({ cmd: 'stats' }).stats;
+  const r = call({ cmd: 'stats' }), s = r.stats;
   const show = [['覚えた語の延べ数', s['覚えた語の延べ数']], ['読み', s['読みの数']], ['話題の語', s['話題の語']], ['表記の記録', s['表記を覚えた語の芯']]];
   $('stats').innerHTML = show.map(([l, v]) => `<div><b>${Number(v).toLocaleString('ja-JP')}</b>${esc(l)}</div>`).join('');
+  $('bUnlearn').disabled = learning || !r.text_undo;
 }
 
 // ---- 打つ・変換する ------------------------------------------------------
@@ -494,6 +495,78 @@ $('importFile').addEventListener('change', async e => {
     stats();
     await idbPut('model', call({ cmd: 'export' }).model).catch(() => {});
   } catch (err) { say('読み込めませんでした：' + err.message); }
+});
+
+// 自分の文章から学ぶ：行の切れ目で分けて少しずつ渡す（そのあいだも画面が止まらないように）
+const LEARN_CHUNK = 20000, LEARN_MAX = 5000000;
+let learning = false;
+// 学べたら true
+async function learnFrom(text, label) {
+  if (!ready || learning) return false;
+  if (!text.trim()) { say('学ぶ文章がありません'); return false; }
+  if (text.length > LEARN_MAX) { say(`文章が長すぎます（${LEARN_MAX.toLocaleString('ja-JP')} 字まで）。分けて読ませてください`); return false; }
+  let ok = false;
+  learning = true;
+  $('bLearnText').disabled = $('bUnlearn').disabled = true;
+  $('learnFile').disabled = true;
+  let n = 0, done = 0, begin = true, chunk = [], size = 0;
+  const flush = async () => {
+    if (!chunk.length) return;
+    if (begin) { say('辞書の索引を作っています…'); await paint(); }
+    n += call({ cmd: 'learn_text', text: chunk.join('\n'), begin }).sentences;
+    begin = false;
+    done += size;
+    chunk = [];
+    size = 0;
+    say(`学んでいます… ${Math.min(100, Math.round(100 * done / text.length))}%`);
+    await paint();
+  };
+  try {
+    for (const line of text.split(/\r\n|\r|\n/)) {
+      chunk.push(line);
+      size += line.length + 1;
+      if (size >= LEARN_CHUNK) await flush();
+    }
+    await flush();
+    say(`${label}から ${n.toLocaleString('ja-JP')} 文を学びました`);
+    ok = true;
+  } catch (err) {
+    say('学べませんでした：' + err.message);
+  } finally {
+    learning = false;
+    $('bLearnText').disabled = false;
+    $('learnFile').disabled = false;
+    stats();
+    saveModel();
+  }
+  return ok;
+}
+// ファイルの文字：UTF-8 として読めなければ Shift_JIS
+async function readText(f) {
+  const b = new Uint8Array(await f.arrayBuffer());
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (e) { return new TextDecoder('shift_jis').decode(b); }
+}
+$('bLearnText').addEventListener('click', async () => {
+  const t = $('learnText');
+  if (await learnFrom(t.value, '貼り付けた文章')) t.value = '';
+});
+$('learnFile').addEventListener('change', async e => {
+  const fs = [...e.target.files];
+  e.target.value = '';
+  if (!fs.length || !ready) return;
+  try {
+    const texts = await Promise.all(fs.map(readText));
+    await learnFrom(texts.join('\n'), fs.length === 1 ? `「${fs[0].name}」` : `${fs.length} つのファイル`);
+  } catch (err) { say('読み込めませんでした：' + err.message); }
+});
+$('bUnlearn').addEventListener('click', () => {
+  if (!ready || learning) return;
+  try {
+    call({ cmd: 'unlearn_text' });
+    say('最後に読ませた文章の学習を取り消しました');
+    stats();
+    idbPut('model', call({ cmd: 'export' }).model).catch(() => {});
+  } catch (err) { say('取り消せませんでした：' + err.message); }
 });
 
 // 2 度押しで実行するボタン（消すもの）
