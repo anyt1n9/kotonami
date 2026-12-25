@@ -26,7 +26,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::analyze::Cls;
 #[cfg(feature = "sudachi")]
@@ -62,7 +62,8 @@ fn py_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
 }
 
 /// 既定の値は、自分の技術文書の一部で学習し、残りで確かめて 1 つずつ合わせたもの（tune・DESIGN.md）。
-#[derive(Clone, Debug, Deserialize)]
+/// 基礎の記録と文脈にかかわる強さは、基礎を数えるのに使っていない一般の文章で合わせ直した（kotonami-tune --base-params。2026-12-25）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Params {
     /// コストと確率の換算（コスト = -temp × log 確率）
@@ -167,28 +168,28 @@ impl Default for Params {
             context_chars: 300,
             seg_w: 300.0,
             seg_cap: 1500.0,
-            seg_base: 0.7,
+            seg_base: 1.4,
             seg_tri: 1.0,
             seg_kappa: 50.0,
-            seg_disc: 10.0,
+            seg_disc: 7.0,
             seg_base_cap: 3.0,
             seg_start: 2000.0,
-            margin: 3000.0,
+            margin: 4200.0,
             base_alpha: 200.0,
             base_beta: 50.0,
-            base_cap: 20.0,
+            base_cap: 28.0,
             base_cap_bi: 40.0,
             base_word_cost: 9000.0,
-            base_word_w: 500.0,
+            base_word_w: 350.0,
             base_tri: 50.0,
             base_cap_tri: 40.0,
             w_base_topic: 1.0,
             base_topic_cap: 5.0,
             w_emb: 5.0,
-            w_next: 0.5,
+            w_next: 0.7,
             next_kappa: 50.0,
             next_cap: 3.0,
-            next_func: 0.0,
+            next_func: 0.2,
             w_key: 0.5,
             key_kappa: 50.0,
             key_cap: 3.0,
@@ -1476,7 +1477,8 @@ mod tests {
         let nodes =
             vec![node(0, 0, "<BOS>"), node(0, 2, "雨"), node(2, 3, "が"), node(3, 5, "降る"), node(3, 5, "振る")];
         let back = vec![0, 0, 1, 0, 0];
-        let p = Params::default();
+        // 下の計算は、強さ 0.7・引く数 10 で書いてある（既定の値が変わっても同じことを確かめる）
+        let p = Params { seg_base: 0.7, seg_disc: 10.0, ..Params::default() };
         let lm = SegLm::new(Some(&b), None, &p, &[Cls::OTHER], reading, &chars, &nodes).unwrap();
         assert_eq!(lm.cls, vec![Cls::OTHER, Cls::N, Cls::P, Cls::V, Cls::V]);
         let adds = lm.adds(&[2], &[3, 4], &nodes, &back);
