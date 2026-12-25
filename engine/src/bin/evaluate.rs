@@ -10,6 +10,7 @@
 //! 使い方：kotonami-eval --train a.md b.md --test c.md [--examples 句ごとの結果.jsonl] [--params '{"alpha": 4}']
 //! 学習した記録を保存して見るときは --save-model 学習.json（Python の試作と同じ形）。
 //! 基礎の記録は data/base/base.tsv があれば使う（--base で別のファイル、--no-base で使わない）。
+//! 文字の言語モデル（文全体を選び直す）は data/base/charlm.bin があれば使う（--lm で別のファイル、--no-lm で使わない）。
 //! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 //! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
@@ -30,7 +31,7 @@ use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::reverse::Reader;
 use kotonami_engine::user_model::UserModel;
-use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
 
 struct Args {
     train: Vec<PathBuf>,
@@ -40,6 +41,8 @@ struct Args {
     save_model: Option<PathBuf>,
     base: Option<PathBuf>,
     no_base: bool,
+    lm: Option<PathBuf>,
+    no_lm: bool,
     conds: String,
     docs: bool,
     whole: bool,
@@ -52,7 +55,7 @@ fn parse_args() -> Result<Args> {
     let mut train = Vec::new();
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
-    let (mut reverse, mut variants) = (false, false);
+    let (mut reverse, mut variants, mut lm, mut no_lm) = (false, false, None, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -71,6 +74,8 @@ fn parse_args() -> Result<Args> {
             }
             "--base" => base = Some(PathBuf::from(it.next().context("--base のあとにファイルがありません")?)),
             "--no-base" => no_base = true,
+            "--lm" => lm = Some(PathBuf::from(it.next().context("--lm のあとにファイルがありません")?)),
+            "--no-lm" => no_lm = true,
             "--conds" => conds = it.next().context("--conds のあとに条件（ABCDE）がありません")?,
             "--docs" => docs = true,
             "--whole" => whole = true,
@@ -88,6 +93,8 @@ fn parse_args() -> Result<Args> {
         save_model,
         base,
         no_base,
+        lm,
+        no_lm,
         conds,
         docs,
         whole,
@@ -123,6 +130,14 @@ fn main() -> Result<()> {
             )
         }
         None => eprintln!("基礎の記録：使わない"),
+    }
+    let lm_path = args.lm.clone().unwrap_or_else(|| charlm_file(&data));
+    if args.lm.is_some() && !lm_path.exists() {
+        bail!("{} がありません", lm_path.display());
+    }
+    let lm = open_charlm(&lm_path, !args.no_lm)?;
+    if lm.is_none() {
+        eprintln!("文字の言語モデル：使わない");
     }
     let index = args.reverse.then(|| sysdict.surface_index());
     let reader = index.as_ref().map(|i| Reader::new(&sysdict, i, base.as_ref()));
@@ -179,6 +194,7 @@ fn main() -> Result<()> {
             &mut analyzer,
             reader.as_ref(),
             base.as_ref(),
+            lm.as_ref(),
             u,
             &test,
             &with(kv)?,

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# ブラウザ版を web/dist/ に組み立てる：ページ（web/www）・エンジン（WebAssembly）・辞書・基礎の記録・ライセンスの表示。
+# ブラウザ版を web/dist/ に組み立てる：ページ（web/www）・エンジン（WebAssembly）・辞書・基礎の記録・文字の言語モデル・ライセンスの表示。
 #   web/dist/ をそのまま静的なファイルとして置けば動く（試すなら python3 -m http.server -d web/dist）。
-#   辞書・つながりのコスト・基礎の記録は zip（data/kotonami-data-1.zip・-2.zip。あわせて約 35MB。1 つ 30MiB まで）にまとめ、
+#   辞書・つながりのコスト・基礎の記録・文字の言語モデルは zip（data/kotonami-data-1.zip〜-3.zip。あわせて約 53MB。1 つ 30MiB まで）にまとめ、
 #   ページが読み込むときに広げる。どの zip にもライセンスの表示（licenses/）を一緒に入れる。
 #   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
-#   基礎の記録がなければ、辞書だけで動くページになる。
+#   基礎の記録がなければ、辞書だけで動くページになる（文字の言語モデル data/base/charlm.bin も、なければ使わない）。
 # 先に scripts/fetch_data.sh（辞書）と、使うなら scripts/build_base.sh（基礎の記録）を動かしておく。
 # rustup・cargo・python3 を使う。
 set -euo pipefail
@@ -60,6 +60,20 @@ if [ -s "$base/base.tsv" ]; then
 else
   echo "（基礎の記録 $base/base.tsv がないので、辞書だけで動くページにします）" >&2
 fi
+if [ -s "$base/base.tsv" ] && [ -s "$base/charlm.bin" ]; then
+  # 文字の言語モデルは、そのまま入れる（文全体を選び直すのに使う。基礎の記録を使う設定のときだけ効く）
+  cp "$base/charlm.bin" "$tmp/charlm.bin"
+  cp "$base/LICENSE-wiki40b" "$out/licenses/base-LICENSE-wiki40b.txt"
+  {
+    cat "$base/SOURCE-charlm.txt"
+    echo
+    echo "ブラウザ版（data/kotonami-data-*.zip の charlm.bin）は、この charlm.bin をそのまま入れたもの。"
+    echo "版：$(cat "$base/CHARLM-VERSION")"
+  } > "$out/licenses/base-SOURCE-charlm.txt"
+  if [ -s "$base/TATOEBA-CONTRIBUTORS-charlm.tsv" ]; then
+    cp "$base/TATOEBA-CONTRIBUTORS-charlm.tsv" "$out/licenses/base-TATOEBA-CONTRIBUTORS-charlm.txt"
+  fi
+fi
 
 # エンジン（WebAssembly）に入っている部品（kotonami 自身を除く）。ライセンスの全文を 1 つのファイルにまとめる
 python3 - "$out" <<'PY'
@@ -99,7 +113,7 @@ python3 - "$tmp" "$out" <<'PY'
 import json, os, sys, zipfile, zlib
 tmp, out = sys.argv[1:]
 limit = 30 << 20
-names = [n for n in ('id.def', 'conn.bin', 'dict.txt', 'base.tsv') if os.path.exists(os.path.join(tmp, n))]
+names = [n for n in ('id.def', 'conn.bin', 'dict.txt', 'base.tsv', 'charlm.bin') if os.path.exists(os.path.join(tmp, n))]
 lic = os.path.join(out, 'licenses')
 lics = [('licenses/' + n, os.path.join(lic, n)) for n in sorted(os.listdir(lic))]
 

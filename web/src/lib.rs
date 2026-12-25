@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::base::BaseModel;
+use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::{SurfaceIndex, SystemDictionary};
 use kotonami_engine::engine::{Candidate, Context, Converter, Params, Segment};
 use kotonami_engine::reverse::Reader;
@@ -58,6 +59,8 @@ struct State {
     conn: Option<Vec<i16>>,
     sys: Option<SystemDictionary>,
     base: Option<BaseModel>,
+    /// 文字の言語モデル（文全体を選び直す。基礎の記録を使う設定のときだけ使う）
+    lm: Option<CharLm>,
     user: UserModel,
     /// この段落で学ぶ前の学習（段落の中の確定を取り消すときに、ここから学び直す）
     snap: Option<UserModel>,
@@ -185,6 +188,12 @@ impl State {
                     "topic_keys": s.topic_keys, "topic_pairs": s.topic_pairs, "emb_words": s.emb_words
                 }}));
             }
+            4 => {
+                let lm = CharLm::parse(&bytes)?;
+                let sizes = lm.sizes();
+                self.lm = Some(lm);
+                return Ok(json!({"lm": {"sizes": sizes}}));
+            }
             _ => bail!("知らないデータの種類です：{kind}"),
         }
         if self.id_def.is_some() && self.dict.is_some() && self.conn.is_some() {
@@ -221,11 +230,8 @@ impl State {
 
     fn converter(&self) -> Result<Converter<'_>> {
         // 学ばない設定でも、覚えたものは変換に使う
-        Ok(Converter::new(self.sys()?, Some(&self.user), self.params.clone()).with_base(if self.use_base {
-            self.base.as_ref()
-        } else {
-            None
-        }))
+        let (base, lm) = if self.use_base { (self.base.as_ref(), self.lm.as_ref()) } else { (None, None) };
+        Ok(Converter::new(self.sys()?, Some(&self.user), self.params.clone()).with_base(base).with_lm(lm))
     }
 
     /// 確定した区切りを、この段落に足す（学ぶ設定なら学ぶ）。

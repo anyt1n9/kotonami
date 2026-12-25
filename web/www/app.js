@@ -114,10 +114,11 @@ async function boot() {
     done += zip.length;
     Object.assign(ents, unzipList(zip));
   }
-  const parts = [['id.def', 0, '品詞の表'], ['conn.bin', 2, 'つながりのコスト'], ['dict.txt', 1, '辞書'], ['base.tsv', 3, '基礎の記録']];
+  const parts = [['id.def', 0, '品詞の表'], ['conn.bin', 2, 'つながりのコスト'], ['dict.txt', 1, '辞書'], ['base.tsv', 3, '基礎の記録'],
+    ['charlm.bin', 4, '文字の言語モデル']];
   for (const [name, kind, label] of parts) {
     if (!ents[name]) {
-      if (kind !== 3) throw new Error(name + ' がありません');
+      if (kind < 3) throw new Error(name + ' がありません');
       continue;
     }
     text.textContent = `${label}を組み立てています…`;

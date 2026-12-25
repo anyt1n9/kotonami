@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::analyze::{Analyzer, Token, Unit};
 use crate::base::BaseModel;
+use crate::charlm::CharLm;
 use crate::dictionary::SystemDictionary;
 use crate::engine::{Context, Converter, Params};
 use crate::reverse::Reader;
@@ -297,6 +298,7 @@ pub fn run(
     analyzer: &mut Analyzer,
     reader: Option<&Reader>,
     base: Option<&BaseModel>,
+    lm: Option<&CharLm>,
     start: Option<&UserModel>,
     test: &[(Vec<Item>, String)],
     params: &Params,
@@ -310,7 +312,7 @@ pub fn run(
     let t0 = Instant::now();
     for (items, line) in test {
         {
-            let conv = Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base);
+            let conv = Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base).with_lm(lm);
             for it in items {
                 let ctx = match (params.use_context && user.is_some(), reader) {
                     (false, _) => None,

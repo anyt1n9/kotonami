@@ -13,28 +13,30 @@
 | `engine/src/analyze.rs` | 文章を読み（打つときのひらがな）と表記に分ける（Sudachi） |
 | `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・かなと漢字の書き分け・話題・自分の辞書）。保存・消す |
 | `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方と、同じ段落に一緒に出やすい語）を読む・書く |
+| `engine/src/charlm.rs` | 文字の言語モデル（4 文字までの並びの確率。一般の文章から作り、変換の最後に文全体を選び直すのに使う）を作る・読む |
+| `engine/src/corpus.rs` | 基礎の記録と文字の言語モデルを作る元の文章（テキストか Wiki-40B の TFRecord）を読む |
 | `engine/src/embed.rs` | 語のベクトル（同じ段落によく一緒に出る語どうしを近くに置いた、語ごとの短いベクトル）を、基礎を作るときに計算する |
-| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換 |
+| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し）と予測変換 |
 | `engine/src/reverse.rs` | 辞書を表記から引いて、文章を語・読み・品詞に分ける（形態素解析の代わり。ブラウザ版が自分の文章から学ぶときに使う） |
 | `engine/src/eval.rs` | 精度を測る |
 | `engine/src/romaji.rs` | ローマ字をひらがなに直す |
-| `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る） |
-| `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録は読むだけ） |
+| `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る）・`kotonami-lm`（文字の言語モデルを作る） |
+| `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録と文字の言語モデルは読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
-| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba・Common Voice の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` を作る |
+| `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba・Common Voice の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` と文字の言語モデル `data/base/charlm.bin` を作る |
 | `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
 | `scripts/prepare_tests.py` | AI に作ってもらった確かめの文を点検し、1 つにまとめて調べる用と測る用に分ける（下の「AI に作ってもらった文で確かめる」） |
 | `scripts/tatoeba.py` | Tatoeba の書き出しから、漢字を含む日本語の文と、投稿者ごとの文の数を取り出す（`build_base.sh` が使う） |
 | `scripts/commonvoice.py` | Mozilla Common Voice の日本語の読み上げ用の文から、漢字を含む文を取り出す（`build_base.sh` が使う） |
 | `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
 | `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
-| `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録の zip・ライセンスの表示） |
+| `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録と文字の言語モデルの zip・ライセンスの表示） |
 
 ## 動かし方（Rust 版）
 
 ```bash
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
-scripts/build_base.sh                 # 基礎の記録を作る（なくても動く。約 1.4GB を取ってきて約 8 分・メモリ約 8GB。作ったら元の文章は消す）
+scripts/build_base.sh                 # 基礎の記録と文字の言語モデルを作る（なくても動く。約 1.4GB を取ってきて約 16 分・メモリ約 8GB。作ったら元の文章は消す）
 cargo build --release
 ./target/release/kotonami-try --learn 自分の文章のフォルダ   # 試し打ち（下）
 ./target/release/kotonami-demo
@@ -45,13 +47,16 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 ```
 
 辞書の置き場所は `data/`（変えるときは環境変数 `KOTONAMI_DATA`）。
+文字の言語モデル `data/base/charlm.bin` があれば、どの道具も、変換の最後に文全体を選び直すのに使う（`kotonami-eval`・`kotonami-tune` は `--no-lm`、
+`kotonami-try` は `--no-base` で使わない。`kotonami-eval --lm ファイル` で別のモデル。作るのは `scripts/build_base.sh`、
+または `kotonami-lm --out charlm.bin 文章 … --weight 3 日常の短い文.txt`。DESIGN.md の「文字の言語モデルで、文全体を選び直す」）。
 基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
 `kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る。条件 `E` は記録が空で文脈がある、
 はじめて使うとき。`--docs` でテストの文章を空の行で別の文書に分ける。`--whole` で句読点で分けずに 1 文ずつ変換して確かめる。`--alts` で「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。`--variants` で、正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も数えた「書き分けを許す」割合も出す。`--reverse` で、学ぶときと文脈を作るときに、
 Sudachi の代わりに辞書を表記から引いて語を分ける（ブラウザ版と同じ学び方））。
 `kotonami-tune --base-params` は、記録が空で文脈がある条件（E）で、基礎の記録と文脈にかかわる強さを 1 つずつ動かし、
 渡した文章ごとの完全一致の平均が上がり、どの文章も下がらない値を探す（`--keep` の文章は平均に入れず、A・E で下がらないことだけを確かめる。
-渡す文章は、基礎の記録を数えるのに使っていない文章にする。DESIGN.md の「基礎の強さを、数えていない文章で合わせ直す」）。メモリが足りないときは `THREADS=2 scripts/build_base.sh`（結果は同じ）。
+渡す文章は、基礎の記録を数えるのに使っていない文章にする。`--keys lm_w,lm_change` のように、動かす強さを選べる。DESIGN.md の「基礎の強さを、数えていない文章で合わせ直す」）。メモリが足りないときは `THREADS=2 scripts/build_base.sh`（結果は同じ）。
 `kotonami-eval` には、句ごとの結果を書き出す `--examples 結果.jsonl`、強さを変える `--params '{"alpha": 4}'`、
 学習した記録を保存する `--save-model 学習.json` がある（保存の形は Python 版と同じで、どちらでも読める）。
 
@@ -152,9 +157,10 @@ python3 -m http.server -d web/dist               # http://localhost:8000/ を開
   文章そのものは保存しない）。最後の読み込みは取り消せる。
   学習はブラウザの中（IndexedDB）に保存し、書き出し・読み込みもできる。形は `kotonami-try --model` と同じ。
 - 区切りの長さはまだ変えられない。
-- 読み込むのは約 35MB（エンジン 0.5MB・辞書と基礎の記録の zip 2 つ）。読み込みと組み立てに約 2 秒、メモリは約 270MB
-  （メモリは 2026-12-18 に測ったもの。そのあと基礎の記録に芯の組の行を足して、広げた大きさが 7.6MB 増えた）。
-  1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った）。
+- 読み込むのは約 53MB（エンジン 0.6MB・辞書と基礎の記録と文字の言語モデルの zip 3 つ）。読み込みと組み立てに約 5 秒、メモリは約 270MB
+  （メモリは 2026-12-18 に測ったもの。そのあと基礎の記録に芯の組の行と語のベクトルを、2026-12-25 に文字の言語モデル（広げて約 41MB）を足した）。
+  1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った。文を打ち終えてから変換するときは、画面に出すまで 20〜50 ミリ秒）。
+- 文字の言語モデルは、基礎の記録を使う設定のときだけ使う（設定で基礎の記録を切ると、どちらも使わない）。
 - 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる。話題の行は捨てない）。
   精度はほぼ同じ（DESIGN.md）。
 
@@ -168,7 +174,8 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 .venv/bin/python tune.py --train 自分の文章1.md --dev 調整用の文章.md
 ```
 
-基礎の記録は、Rust 版の `scripts/build_base.sh` で作った `data/base/base.tsv` があれば読む（Python 版では作らない）。
+基礎の記録と文字の言語モデルは、Rust 版の `scripts/build_base.sh` で作った `data/base/base.tsv`・`charlm.bin` があれば読む（Python 版では作らない。
+`evaluate.py`・`tune.py` は `--no-lm` で言語モデルを使わない）。
 前の形の基礎の記録（1 行目が `# kotonami-base 1`〜`3`。助詞の前の語との組・話題の組・「を」の前の語と語の芯の組がない）も読める。
 `scripts/build_base.sh` をもう一度動かすと、新しい形で作り直す。
 
@@ -196,6 +203,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 辞書を表記から引く部品を足したあと（2026-12-24）：同じもの | すべて同じ（点数は最後の桁まで） |
 | 語のベクトルを足したあと（2026-12-24）：同じもの | すべて同じ（点数は最後の桁まで） |
 | 基礎の強さを合わせ直したあと（2026-12-25）：同じもの | すべて同じ（点数は最後の桁まで） |
+| 文字の言語モデルで文全体を選び直すようにしたあと（2026-12-25）：同じもの | すべて同じ（点数は最後の桁まで） |
 
 辞書を表記から引いて語を分ける部品（`engine/src/reverse.rs`・`kotonami-eval --reverse`）はブラウザ版のためのもので、Python の試作には写していない。
 
@@ -223,13 +231,13 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 |---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト（`scripts/fetch_data.sh` で取ってくる。リポジトリには入れない） | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン）。全文は取ってきた `data/mozc/LICENSE`・`README.txt` |
 | SudachiDict core（同じく取ってくる） | Apache-2.0。全文は `data/sudachi/LICENSE-2.0.txt` |
-| Wiki-40B の日本語（基礎の記録を作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt` とライセンスの全文 `LICENSE-wiki40b`・使った青空文庫の作品の一覧 `AOZORA-WORKS.tsv`・Tatoeba の投稿者の一覧 `TATOEBA-CONTRIBUTORS.tsv` を添えて CC BY-SA 3.0 で |
+| Wiki-40B の日本語（基礎の記録と文字の言語モデルを作る元。`scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY-SA 3.0（元は Wikipedia の記事）。作った `data/base/base.tsv`・`charlm.bin` もリポジトリには入れない。人に渡すなら、出典 `data/base/SOURCE.txt`・`SOURCE-charlm.txt` とライセンスの全文 `LICENSE-wiki40b`・使った青空文庫の作品の一覧 `AOZORA-WORKS.tsv`・Tatoeba の投稿者の一覧 `TATOEBA-CONTRIBUTORS.tsv` を添えて CC BY-SA 3.0 で |
 | 青空文庫の、著作権の切れた新字新仮名の作品（基礎の記録の、助詞の前の語との組を作る元。GitHub の写しのテキスト版 `aozorahack/aozorabunko_text` を版を決めて取ってきて、作ったら消す） | 著作権の切れた作品は自由に使える（[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)）。作品と、かかわった人がみな著作権フラグ「なし」のものだけを使う。使った作品の作品名・著者・底本・入力者・校正者を `data/base/AOZORA-WORKS.tsv` に残す |
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
-| Tatoeba の日本語の文（基礎の記録の元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
-| Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録の元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
+| Tatoeba の日本語の文（基礎の記録と文字の言語モデルの元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
+| Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録と文字の言語モデルの元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
-| ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録を含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
+| ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録と文字の言語モデルを含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 
 このリポジトリ自体のライセンスはまだ決めていない（決めるまでは、ほかの人が使う・配ることは許していない状態）。

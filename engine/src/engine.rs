@@ -1,4 +1,4 @@
-//! かな漢字変換のエンジン。2 段階で変換する。
+//! かな漢字変換のエンジン。2 段階で変換し、最後に文全体を選び直す。
 //!
 //! 1 段目：区切り方を決める
 //!   読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
@@ -18,11 +18,15 @@
 //!   - 次の語（基礎）    : 候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所、医師 を より 意思 を 伝える）
 //!   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 //!
+//! 最後に：区切りごとの上位の候補の組み合わせから、文字の言語モデル（charlm.rs）で文として自然なものを選び、
+//!   各区切りの 1 位にする（choose_sentence。1 位から変えるほど引く。区切り方は変えない）。
+//!
 //! Python の試作（ime/engine.py）と同じ計算を同じ順で行うので、結果も同じになる
 //! （予測変換で点が同じ候補の順だけは違うことがある。Python は読みの集合の順が実行ごとに変わる）。
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::f64::consts::LN_10;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -32,6 +36,7 @@ use crate::analyze::Cls;
 #[cfg(feature = "sudachi")]
 use crate::analyze::{Analyzer, Unit};
 use crate::base::{BaseModel, Counts};
+use crate::charlm::{self, CharLm};
 use crate::dictionary::SystemDictionary;
 use crate::text::{has_kanji, is_kanji_or_kata, skeleton, stem, to_kata, word_key};
 #[cfg(feature = "sudachi")]
@@ -147,9 +152,23 @@ pub struct Params {
     /// 次の語の芯の組：次の区切りが「を」とその次の内容語のとき、候補のあとの「を」のあとに、その語の芯が出やすいか
     /// （「を」だけのあとと比べた対数比。かんそう を 書く → 感想）の強さ。0 なら使わない
     pub w_key_next: f64,
+    /// 文全体の選び直し：文字の言語モデル（charlm.rs）の確率（自然対数）に掛ける強さ。0 なら選び直さない
+    pub lm_w: f64,
+    /// 文全体の選び直し：1 文字ごとに足す分（正なら長い表記、負なら短い表記を好む）
+    pub lm_char: f64,
+    /// 文全体の選び直し：区切りの 1 位から変えるごとに引く分（言語モデルが、分野の語を一般の語に変えすぎないように）
+    pub lm_change: f64,
+    /// 文全体の選び直し：区切りの 1 位があなたの記録にある書き方で、変える先が記録にない書き方なら、さらに引く分
+    /// （学んだ書き分けを、一般の文章の書き方に戻さないように）
+    pub lm_user: f64,
+    /// 文全体の選び直し：区切りごとに見る候補の数
+    pub lm_cands: usize,
+    /// 文全体の選び直し：区切りを 1 つ進めるごとに残す組み合わせの数
+    pub lm_beam: usize,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
+    pub use_lm: bool,
 }
 
 impl Default for Params {
@@ -194,9 +213,16 @@ impl Default for Params {
             key_kappa: 50.0,
             key_cap: 3.0,
             w_key_next: 0.3,
+            lm_w: 0.8,
+            lm_char: 0.0,
+            lm_change: 3.0,
+            lm_user: 4.0,
+            lm_cands: 5,
+            lm_beam: 12,
             use_user: true,
             use_context: true,
             use_base: true,
+            use_lm: true,
         }
     }
 }
@@ -1111,18 +1137,32 @@ pub struct Converter<'a> {
     pub user: Option<&'a UserModel>,
     /// 基礎の記録（一般の文章から学んだもの）
     pub base: Option<&'a BaseModel>,
+    /// 文字の言語モデル（文全体を選び直すのに使う）
+    pub lm: Option<&'a CharLm>,
     pub params: Params,
 }
 
 impl<'a> Converter<'a> {
     pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
-        Converter { sys, user, base: None, params }
+        Converter { sys, user, base: None, lm: None, params }
     }
 
     /// 基礎の記録（一般の文章から学んだもの）を使う。
     pub fn with_base(mut self, base: Option<&'a BaseModel>) -> Converter<'a> {
         self.base = base;
         self
+    }
+
+    /// 文字の言語モデル（文全体を選び直すのに使う）を使う。
+    pub fn with_lm(mut self, lm: Option<&'a CharLm>) -> Converter<'a> {
+        self.lm = lm;
+        self
+    }
+
+    /// 文全体の選び直しに使う言語モデル（使わないなら None）。
+    fn active_lm(&self) -> Option<&'a CharLm> {
+        let p = &self.params;
+        self.lm.filter(|_| p.use_lm && p.lm_w != 0.0 && p.lm_cands >= 2 && p.lm_beam >= 1)
     }
 
     // ---- 変換 ---------------------------------------------------------
@@ -1133,8 +1173,12 @@ impl<'a> Converter<'a> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
         let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
+        let at_bos = prev == BOS;
         let (prev, start) = split_prev(prev);
         let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
+        let lm = self.active_lm();
+        // 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
+        let n_keep = if lm.is_some() { n_candidates.max(self.params.lm_cands) } else { n_candidates };
         let mut segs = Vec::with_capacity(path.len());
         // 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         // 話題の手がかりにする（その区切り自身の語は入れない。1 回目の答えを自分で強めないように）
@@ -1169,7 +1213,7 @@ impl<'a> Converter<'a> {
                 segs.push(Segment {
                     reading: r.to_string(),
                     surface: cands[0].surface.clone(),
-                    candidates: cands.into_iter().take(n_candidates).collect(),
+                    candidates: cands.into_iter().take(n_keep).collect(),
                 });
             }
             if pass == 0 && passes == 2 {
@@ -1187,7 +1231,75 @@ impl<'a> Converter<'a> {
                     .collect();
             }
         }
+        if let Some(lm) = lm {
+            let eos = reading.ends_with(['。', '！', '？', '!', '?']);
+            self.choose_sentence(lm, sc.user, &mut segs, at_bos, eos);
+            for s in &mut segs {
+                s.candidates.truncate(n_candidates);
+            }
+        }
         segs
+    }
+
+    /// 文全体の選び直し：区切りごとの上位の候補の組み合わせから、文字の言語モデルで文全体を見ていちばん良いものを選び、
+    /// 選んだ候補を各区切りの 1 位にする（ほかの候補の順はそのまま）。区切り方は変えない。
+    ///
+    /// 組み合わせの値は、区切りごとの（1 位との点の差 ÷ temp。候補の確率の対数に当たる）の和に、
+    /// lm_w × ln P(文の文字の並び) と lm_char × 字数を足し、1 位から変えた区切りごとに lm_change を引いたもの
+    /// （1 位があなたの記録にある書き方なら、さらに lm_user を引く）。
+    ///
+    /// 区切りを前から 1 つずつ進め、値の高い順に lm_beam 個を残す（同じ値なら先に作ったほう）。
+    /// 文の頭（bos）なら <s> から読み、読みが 。！？ で終わる（eos）なら最後に </s> の確率も足す。
+    fn choose_sentence(&self, lm: &CharLm, user: Option<&UserModel>, segs: &mut [Segment], bos: bool, eos: bool) {
+        let p = &self.params;
+        // (値, 選んだ候補の番号, 直前の文字)
+        let mut hyps: Vec<(f64, Vec<usize>, Vec<u32>)> =
+            vec![(0.0, Vec::new(), if bos { vec![charlm::BOS] } else { Vec::new() })];
+        for seg in segs.iter() {
+            let cands = &seg.candidates[..seg.candidates.len().min(p.lm_cands)];
+            let m = cands.iter().map(|c| c.score).fold(f64::INFINITY, f64::min);
+            // あなたの記録にある書き方か
+            let used = user.map(|u| u.surfaces(&seg.reading)).unwrap_or_default();
+            let known: Vec<bool> = cands.iter().map(|c| used.contains_key(c.surface.as_str())).collect();
+            let mut next = Vec::with_capacity(hyps.len() * cands.len());
+            for (v, picks, hist) in &hyps {
+                for (j, c) in cands.iter().enumerate() {
+                    let (h, lp) = lm.extend(hist, &c.surface);
+                    let chg = match j {
+                        0 => 0.0,
+                        _ if known[0] => p.lm_change + p.lm_user,
+                        _ => p.lm_change,
+                    };
+                    let x = v - (c.score - m) / p.temp
+                        + p.lm_w * (lp * LN_10)
+                        + p.lm_char * c.surface.chars().count() as f64
+                        - chg;
+                    let mut pk = picks.clone();
+                    pk.push(j);
+                    next.push((x, pk, h));
+                }
+            }
+            next.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            next.truncate(p.lm_beam);
+            hyps = next;
+        }
+        let mut best: Option<(f64, &Vec<usize>)> = None;
+        for (v, picks, hist) in &hyps {
+            let x = if eos { v + p.lm_w * (lm.logp(hist, charlm::EOS) * LN_10) } else { *v };
+            if best.is_none_or(|b| x > b.0) {
+                best = Some((x, picks));
+            }
+        }
+        let Some((_, picks)) = best else {
+            return;
+        };
+        for (s, &j) in segs.iter_mut().zip(picks) {
+            if j > 0 {
+                let c = s.candidates.remove(j);
+                s.surface = c.surface.clone();
+                s.candidates.insert(0, c);
+            }
+        }
     }
 
     /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
@@ -1441,6 +1553,56 @@ mod tests {
         assert_eq!(tri_backoff(&b, "お土産", "を", "もらう").unwrap().get("貰う", Cls::V), 6);
         assert!(tri_backoff(&b, "おみやげ", "を", "かい").is_none());
         assert!(tri_backoff(&b, "土産", "が", "かい").is_none());
+    }
+
+    #[test]
+    fn sentence_lm_rescoring() {
+        use super::{Candidate, Segment};
+        use crate::charlm::{norm_char, Counter, LmOpts};
+        // 小さな文章の言語モデル：汽車 が 走る
+        let text = ["汽車が走る。", "汽車が走った。", "汽車が着く。", "記者が書く。", "雨が降る。"];
+        let mut cc = std::collections::HashMap::new();
+        for t in text {
+            for c in t.chars() {
+                *cc.entry(norm_char(c)).or_insert(0u64) += 1;
+            }
+        }
+        let mut counter = Counter::new(&cc, 4);
+        for t in text {
+            counter.add(t, 3);
+        }
+        let lm = counter.finish(&LmOpts { order: 4, prune: vec![0] });
+        let cand =
+            |s: &str, score: f64| Candidate { surface: s.into(), score, rid: 0, cls: Cls::N, why: String::new() };
+        let segs = || {
+            vec![
+                Segment {
+                    reading: "きしゃ".into(),
+                    surface: "記者".into(),
+                    candidates: vec![cand("記者", 0.0), cand("汽車", 300.0)],
+                },
+                Segment { reading: "が".into(), surface: "が".into(), candidates: vec![cand("が", 0.0)] },
+                Segment {
+                    reading: "はしる".into(), surface: "走る".into(), candidates: vec![cand("走る", 0.0)]
+                },
+            ]
+        };
+        let sys = SystemDictionary::empty();
+        let pick = |p: Params, user: Option<&UserModel>| {
+            let conv = Converter::new(&sys, None, p);
+            let mut s = segs();
+            conv.choose_sentence(&lm, user, &mut s, true, false);
+            assert_eq!(s[0].surface, s[0].candidates[0].surface);
+            (s[0].surface.clone(), s[0].candidates.len())
+        };
+        // 文全体では 汽車 が 走る が自然なので、1 位を変える（ほかの候補は残す）
+        assert_eq!(pick(Params { lm_change: 0.5, ..Params::default() }, None), ("汽車".to_string(), 2));
+        // 変える分を大きく引けば、変えない
+        assert_eq!(pick(Params { lm_change: 50.0, ..Params::default() }, None).0, "記者");
+        // 1 位があなたの記録にある書き方なら、さらに引く
+        let mut u = UserModel::new();
+        u.uni.entry("きしゃ".into()).or_default().insert(SurfCls("記者".into(), Cls::N), 3);
+        assert_eq!(pick(Params { lm_change: 0.5, lm_user: 50.0, ..Params::default() }, Some(&u)).0, "記者");
     }
 
     #[test]

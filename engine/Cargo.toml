@@ -39,6 +39,10 @@ path = "src/bin/base.rs"
 required-features = ["sudachi"]
 
 [[bin]]
+name = "kotonami-lm"
+path = "src/bin/lm.rs"
+
+[[bin]]
 name = "kotonami-try"
 path = "src/bin/try.rs"
 required-features = ["sudachi"]

@@ -10,7 +10,10 @@
   D C ＋ 打ちながら学ぶ（1 行打ち終わるたびに、その行を覚える。実際の IME と同じ）
   E 辞書（＋基礎）＋文脈。あなたの記録はまだ空（はじめて使うとき。基礎の話題と文書内の繰り返しだけが効く）
 
-使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--conds AB] [--docs] [--whole] [--alts]
+文字の言語モデル（文全体を選び直す）は data/base/charlm.bin があれば使う（--lm で別のファイル、--no-lm で使わない）。
+
+使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--lm 言語モデル.bin | --no-lm]
+                           [--conds AB] [--docs] [--whole] [--alts]
   --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）
   --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）
   --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする
@@ -26,6 +29,7 @@ import time
 
 from ime.analyze import Analyzer, has_kanji, sentences
 from ime.base import BaseModel
+from ime.charlm import CharLm
 from ime.dictionary import SystemDictionary
 from ime.engine import Context, Converter, Params
 from ime.user_model import UserModel, prev_marker
@@ -153,11 +157,26 @@ def load_base(path: str = '', no_base: bool = False):
     return None
 
 
+LM_FILE = 'data/base/charlm.bin'
+
+
+def load_lm(path: str = '', no_lm: bool = False):
+    """--lm があればそれ、なければ data/base/charlm.bin があれば読む。"""
+    if no_lm:
+        return None
+    if path or os.path.exists(LM_FILE):
+        t = time.time()
+        lm = CharLm.load(path or LM_FILE)
+        print(f'（文字の言語モデル：並びの数 {lm.sizes()} を {time.time() - t:.1f} 秒で読み込み）', file=sys.stderr)
+        return lm
+    return None
+
+
 def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False, whole=False,
-        alts=False):
+        alts=False, lm=None):
     """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
     user = copy.deepcopy(start) if start is not None else None
-    conv = Converter(sysdict, user, params, base)
+    conv = Converter(sysdict, user, params, base, lm)
     n = exact = chars = errs = 0
     t0 = time.time()
     for items, line in iter_lines(test_text, analyzer, docs, whole, alts):
@@ -189,6 +208,8 @@ def main() -> None:
     ap.add_argument('--params', default='{}')
     ap.add_argument('--base', default='', help='基礎の記録（既定：data/base/base.tsv があればそれ）')
     ap.add_argument('--no-base', action='store_true', help='基礎の記録を使わない')
+    ap.add_argument('--lm', default='', help='文字の言語モデル（既定：data/base/charlm.bin があればそれ）')
+    ap.add_argument('--no-lm', action='store_true', help='文字の言語モデルを使わない')
     ap.add_argument('--conds', default='ABCD', help='測る条件（たとえば AC。E もある）')
     ap.add_argument('--docs', action='store_true', help='テストの文章を空の行で別の文書に分ける')
     ap.add_argument('--whole', action='store_true', help='句読点で分けず、1 文ずつ変換して確かめる')
@@ -203,6 +224,9 @@ def main() -> None:
               f'{sum(len(v) for v in base.words.values())}', file=sys.stderr)
     else:
         print('基礎の記録：使わない', file=sys.stderr)
+    lm = load_lm(args.lm, args.no_lm)
+    if lm is None:
+        print('文字の言語モデル：使わない', file=sys.stderr)
     user = UserModel()
     for path in args.train:
         with open(path, encoding='utf-8') as f:
@@ -224,7 +248,7 @@ def main() -> None:
     ]
     start = {None: None, False: UserModel(), True: user}
     rows = [run(sysdict, analyzer, base, start[mine], test_text, P(**kv), online, label, collect, args.docs, args.whole,
-                args.alts)
+                args.alts, lm)
             for k, label, mine, kv, online in conds if k in args.conds]
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))

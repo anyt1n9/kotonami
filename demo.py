@@ -7,6 +7,7 @@ import time
 
 from ime.analyze import Analyzer
 from ime.base import BaseModel
+from ime.charlm import CharLm
 from ime.dictionary import SystemDictionary
 from ime.engine import Context, Converter
 from ime.user_model import UserModel, prev_marker
@@ -64,13 +65,14 @@ def main():
     analyzer = Analyzer()
     sysdict = SystemDictionary('data/mozc')
 
+    lm = CharLm.load('data/base/charlm.bin') if os.path.exists('data/base/charlm.bin') else None
     base = None
     if os.path.exists('data/base/base.tsv'):
         t = time.perf_counter()
         base = BaseModel.load('data/base/base.tsv')
         print(f'（基礎の記録 {len(base.uni)} 読み・直前の語との組 {len(base.bi)}・助詞の前の語との組 {len(base.tri)}・辞書にない名詞 '
               f'{sum(len(v) for v in base.words.values())} を {time.perf_counter() - t:.2f} 秒で読み込み）\n')
-        dict_only, with_base = Converter(sysdict), Converter(sysdict, base=base)
+        dict_only, with_base = Converter(sysdict), Converter(sysdict, base=base, lm=lm)
         print('■ 基礎（一般の文章から学んだ記録）の効き目：辞書だけ → 辞書＋基礎')
         for reading in BASE_CASES:
             print(f'  {reading} → {dict_only.convert_text(reading)} → {with_base.convert_text(reading)}')
@@ -79,13 +81,13 @@ def main():
         print('（基礎の記録がないので、辞書だけで変換します。作るときは scripts/build_base.sh）\n')
 
     print('■ 学習なし（辞書＋基礎）' if base else '■ 学習なし（辞書だけ）')
-    plain = Converter(sysdict, base=base)
+    plain = Converter(sysdict, base=base, lm=lm)
     for before, reading in CASES:
         show(plain, before, reading, analyzer)
 
     user = UserModel()
     user.learn_text(PAST_WRITING, analyzer, sysdict)
-    conv = Converter(sysdict, user, base=base)
+    conv = Converter(sysdict, user, base=base, lm=lm)
     print('\n■ あなたの過去の文章を学習したあと（文脈で選ぶ）')
     for before, reading in CASES:
         show(conv, before, reading, analyzer)

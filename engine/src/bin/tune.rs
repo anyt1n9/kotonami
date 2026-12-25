@@ -3,18 +3,18 @@
 //! kotonami-tune --train 学習用1.md 学習用2.md --dev 調整用.md
 //!
 //! 試験に使う文章は、ここに渡さない（最後の試験の数字が、合わせ込みで良く見えないように）。
-//! 基礎の記録は data/base/base.tsv があれば使う（--no-base で使わない）。
+//! 基礎の記録は data/base/base.tsv、文字の言語モデルは data/base/charlm.bin があれば使う（--no-base・--no-lm で使わない）。
 //!
 //! 基礎の強さを合わせる（Rust 版だけ）：
 //!
-//! kotonami-tune --base-params --test 文章1.txt --test-docs 文章2.txt [--keep 調整用.md] [--whole] [--rounds 2] [--threads 4] [--floor 0.25] [--from '{...}']
+//! kotonami-tune --base-params --test 文章1.txt --test-docs 文章2.txt [--keep 調整用.md] [--whole] [--rounds 2] [--threads 4] [--floor 0.25] [--from '{...}'] [--keys a,b] [--no-lm]
 //!
 //! 記録が空で文脈がある条件（E）で、基礎の記録と文脈にかかわる強さ（BASE_KEYS）を 1 つずつ、今の値の
-//! 0.5・0.7・1.4・2 倍（0 なら ZERO_TRY の値）に動かし、文章ごとの完全一致の平均が EPS より上がり、
+//! 0.5・0.7・1.4・2 倍（0 なら ZERO_TRY の値。正にも負にもなる強さは SIGNED の数を足す）に動かし、文章ごとの完全一致の平均が EPS より上がり、
 //! しかもどの文章も --floor（ポイント、既定 0.25）より下がらなければ変える（ある種の文章だけのために、ほかを下げない）。
 //! --keep の文章は平均に入れず、下がらないことだけを確かめる（はじめの値からも、--floor より下がらない）。
 //! --keep の文章は、文脈なし（A）でも同じように確かめる。
-//! 4 つの値は並べて測る（--threads）。--test-docs の文章は、空の行で別の文書に分ける（--docs と同じ）。
+//! --keys で、動かす強さを選べる（既定は BASE_KEYS のすべて）。4 つの値は並べて測る（--threads）。--test-docs の文章は、空の行で別の文書に分ける（--docs と同じ）。
 //! ここに渡す文章は、基礎の記録を数えるのに使っていない文章にする（数えた文章で合わせると、記録を覚えているだけになる）。
 //! 試験に使う文章も渡さない。
 
@@ -24,14 +24,15 @@ use std::path::PathBuf;
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::Analyzer;
 use kotonami_engine::base::BaseModel;
+use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params};
 use kotonami_engine::eval::{lev, lines, run};
 use kotonami_engine::user_model::UserModel;
-use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
 
 /// 基礎の強さを合わせるときに動かす強さ。
-const BASE_KEYS: [&str; 30] = [
+const BASE_KEYS: [&str; 33] = [
     "temp",
     "margin",
     "base_alpha",
@@ -62,7 +63,13 @@ const BASE_KEYS: [&str; 30] = [
     "seg_disc",
     "seg_base_cap",
     "seg_start",
+    "lm_w",
+    "lm_char",
+    "lm_change",
 ];
+
+/// 正にも負にもなる強さ（掛けずに足して動かす。足す数）。
+const SIGNED: [(&str, [f64; 4]); 1] = [("lm_char", [-0.5, -0.2, 0.2, 0.5])];
 
 /// 今の値が 0 の強さを試す値。
 const ZERO_TRY: [f64; 4] = [0.1, 0.3, 1.0, 3.0];
@@ -96,6 +103,7 @@ type Doc = Vec<(String, String, Vec<String>, &'static str, Option<Context>)>;
 fn score_sets(
     sysdict: &SystemDictionary,
     base: &BaseModel,
+    lm: Option<&CharLm>,
     sets: &[Vec<Doc>],
     m: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(Vec<f64>, f64)> {
@@ -105,7 +113,7 @@ fn score_sets(
     for set in sets {
         let (mut n, mut exact) = (0usize, 0usize);
         for doc in set {
-            let conv = Converter::new(sysdict, Some(&empty), p.clone()).with_base(Some(base));
+            let conv = Converter::new(sysdict, Some(&empty), p.clone()).with_base(Some(base)).with_lm(lm);
             for (reading, surface, alts, prev, ctx) in doc {
                 let out = conv.convert_text(reading, ctx.as_ref(), prev);
                 n += 1;
@@ -122,7 +130,7 @@ fn score_sets(
 /// 基礎の強さを合わせる（--base-params）。
 fn tune_base(args: Vec<String>) -> Result<()> {
     let (mut tests, mut whole, mut rounds, mut threads, mut from) = (Vec::new(), false, 2usize, 4usize, None);
-    let mut floor = 0.25;
+    let (mut floor, mut use_lm, mut only) = (0.25, true, None::<Vec<String>>);
     // 文章ごとの（ファイル, 空の行で文書に分けるか, 平均に入れるか）
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -141,6 +149,19 @@ fn tune_base(args: Vec<String>) -> Result<()> {
             "--threads" => threads = it.next().context("--threads のあとに数がありません")?.parse::<usize>()?.max(1),
             "--from" => from = Some(it.next().context("--from のあとに JSON がありません")?),
             "--floor" => floor = it.next().context("--floor のあとに数がありません")?.parse()?,
+            "--no-lm" => use_lm = false,
+            "--keys" => {
+                let ks: Vec<String> = it
+                    .next()
+                    .context("--keys のあとに強さの名前がありません")?
+                    .split(',')
+                    .map(str::to_string)
+                    .collect();
+                if let Some(k) = ks.iter().find(|k| !BASE_KEYS.contains(&k.as_str())) {
+                    bail!("動かせない強さです：{k}");
+                }
+                only = Some(ks);
+            }
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -150,6 +171,7 @@ fn tune_base(args: Vec<String>) -> Result<()> {
     let data = data_dir();
     let sysdict = SystemDictionary::open(&mozc_dir(&data))?;
     let base = BaseModel::open(&base_file(&data))?;
+    let lm = open_charlm(&charlm_file(&data), use_lm)?;
     let mut analyzer = Analyzer::open(&sudachi_dic(&data))?;
     let mut best: serde_json::Map<String, serde_json::Value> = match &from {
         Some(j) => serde_json::from_str(j)?,
@@ -194,17 +216,22 @@ fn tune_base(args: Vec<String>) -> Result<()> {
         let v: Vec<f64> = per.iter().zip(&used).filter(|(_, u)| **u).map(|(x, _)| *x).collect();
         v.iter().sum::<f64>() / v.len() as f64
     };
-    let (mut cur_per, mut cur_ch) = score_sets(&sysdict, &base, &sets, &best)?;
+    let (mut cur_per, mut cur_ch) = score_sets(&sysdict, &base, lm.as_ref(), &sets, &best)?;
     let mut cur = mean(&cur_per);
     let start_per = cur_per.clone();
     println!("はじめ {cur:.3}（{}・文字 {cur_ch:.3}）", show(&cur_per));
     let defaults = serde_json::to_value(Params::default())?;
     for round in 1..=rounds {
         let mut changed = false;
-        for key in BASE_KEYS {
+        for key in BASE_KEYS.iter().copied().filter(|k| only.as_ref().is_none_or(|o| o.iter().any(|x| x == k))) {
             let v = best.get(key).or_else(|| defaults.get(key)).and_then(|x| x.as_f64()).context("知らない強さです")?;
-            let tries: Vec<f64> =
-                if v == 0.0 { ZERO_TRY.to_vec() } else { [0.5, 0.7, 1.4, 2.0].iter().map(|f| round3(v * f)).collect() };
+            let tries: Vec<f64> = if let Some((_, d)) = SIGNED.iter().find(|x| x.0 == key) {
+                d.iter().map(|x| round3(v + x)).collect()
+            } else if v == 0.0 {
+                ZERO_TRY.to_vec()
+            } else {
+                [0.5, 0.7, 1.4, 2.0].iter().map(|f| round3(v * f)).collect()
+            };
             let cands: Vec<serde_json::Map<String, serde_json::Value>> = tries
                 .iter()
                 .map(|&t| {
@@ -216,7 +243,8 @@ fn tune_base(args: Vec<String>) -> Result<()> {
             let mut res: Vec<(Vec<f64>, f64)> = Vec::new();
             for chunk in cands.chunks(threads) {
                 let out: Vec<Result<(Vec<f64>, f64)>> = std::thread::scope(|sc| {
-                    let hs: Vec<_> = chunk.iter().map(|m| sc.spawn(|| score_sets(&sysdict, &base, &sets, m))).collect();
+                    let hs: Vec<_> =
+                        chunk.iter().map(|m| sc.spawn(|| score_sets(&sysdict, &base, lm.as_ref(), &sets, m))).collect();
                     hs.into_iter().map(|h| h.join().expect("測る途中で止まりました")).collect()
                 });
                 for r in out {
@@ -259,7 +287,7 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "--base-params") {
         return tune_base(args[1..].to_vec());
     }
-    let (mut train, mut dev, mut no_base) = (Vec::new(), None, false);
+    let (mut train, mut dev, mut no_base, mut use_lm) = (Vec::new(), None, false, true);
     let mut it = args.into_iter().peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -270,6 +298,7 @@ fn main() -> Result<()> {
             }
             "--dev" => dev = Some(PathBuf::from(it.next().context("--dev のあとにファイルがありません")?)),
             "--no-base" => no_base = true,
+            "--no-lm" => use_lm = false,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -283,6 +312,7 @@ fn main() -> Result<()> {
     let mut analyzer = Analyzer::open(&sudachi_dic(&data))?;
     let path = base_file(&data);
     let base = if !no_base && path.exists() { Some(BaseModel::open(&path)?) } else { None };
+    let lm = open_charlm(&charlm_file(&data), use_lm)?;
     let mut user = UserModel::new();
     for p in &train {
         user.learn_text(&fs::read_to_string(p)?, &mut analyzer, &sysdict);
@@ -295,7 +325,20 @@ fn main() -> Result<()> {
             let mut m = best.clone();
             m.insert(k.into(), serde_json::json!(v));
             let p: Params = serde_json::from_value(serde_json::Value::Object(m))?;
-            let r = run(&sysdict, &mut analyzer, None, base.as_ref(), Some(&user), &dev, &p, false, false, "C", None);
+            let r = run(
+                &sysdict,
+                &mut analyzer,
+                None,
+                base.as_ref(),
+                lm.as_ref(),
+                Some(&user),
+                &dev,
+                &p,
+                false,
+                false,
+                "C",
+                None,
+            );
             res.push((r.exact_pct, r.char_pct, v));
         }
         // 完全一致、文字の正解率、値の大きい順（tune.py と同じ）

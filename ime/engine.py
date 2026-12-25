@@ -1,4 +1,4 @@
-"""かな漢字変換のエンジン（試作）。2 段階で変換する。
+"""かな漢字変換のエンジン（試作）。2 段階で変換し、最後に文全体を選び直す。
 
 1 段目：区切り方を決める
   読みのすべての区切り方と表記を並べた網（ラティス）を作り、語のコスト（辞書）＋つながりのコスト
@@ -19,6 +19,8 @@
   - 文脈（基礎の話題）: 同じことを一般の文章で（熱帯魚の話なら 観賞、映画の話なら 鑑賞）。はじめて書く話題でも効く
   - 次の語（基礎）    : 候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所、医師 を より 意思 を 伝える）
   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
+最後に：区切りごとの上位の候補の組み合わせから、文字の言語モデル（charlm.py）で文として自然なものを選び、
+  各区切りの 1 位にする（_choose_sentence。1 位から変えるほど引く。区切り方は変えない）。
 
 区切り方まで学習で動かすと、辞書のコストは品詞ごとに基準が違う（助詞・接尾語はコスト 0 など）ため、
 1 回使っただけの短い語が区切り方ごと変えてしまう（試作の 1 回目で「配置」→「は位置」・「起動」→「黄同」）。
@@ -34,10 +36,12 @@ import numpy as np
 
 from .analyze import Analyzer, has_kanji, is_kanji_or_kata, sentences, skeleton, stem, word_key
 from .base import BaseModel
+from .charlm import BOS as LM_BOS, EOS as LM_EOS, CharLm
 from .dictionary import SystemDictionary
 from .user_model import BOS, MID, NUM, UserModel
 
 CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
+LN_10 = math.log(10)
 
 
 @dataclass
@@ -85,9 +89,16 @@ class Params:
     key_kappa: float = 50.0    # 芯の組：回数の少ない組を中立に寄せる強さ
     key_cap: float = 3.0       # 芯の組：対数比の上限（下限はその負）
     w_key_next: float = 0.3    # 次の語の芯の組：次の区切りが「を」とその次の内容語のとき、候補のあとの「を」のあとにその語の芯が出やすいか（かんそう を 書く → 感想）
+    lm_w: float = 0.8          # 文全体の選び直し：文字の言語モデル（charlm）の確率（自然対数）に掛ける強さ。0 なら選び直さない
+    lm_char: float = 0.0       # 文全体の選び直し：1 文字ごとに足す分（正なら長い表記、負なら短い表記を好む）
+    lm_change: float = 3.0     # 文全体の選び直し：区切りの 1 位から変えるごとに引く分（分野の語を一般の語に変えすぎないように）
+    lm_user: float = 4.0       # 文全体の選び直し：区切りの 1 位があなたの記録にある書き方なら、変えるときにさらに引く分
+    lm_cands: int = 5          # 文全体の選び直し：区切りごとに見る候補の数
+    lm_beam: int = 12          # 文全体の選び直し：区切りを 1 つ進めるごとに残す組み合わせの数
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
+    use_lm: bool = True
 
 
 @dataclass
@@ -671,19 +682,29 @@ def skeleton_avg(keyed: dict, raw: dict, p: dict) -> dict:
 
 class Converter:
     def __init__(self, sysdict: SystemDictionary, user: Optional[UserModel] = None,
-                 params: Optional[Params] = None, base: Optional[BaseModel] = None) -> None:
+                 params: Optional[Params] = None, base: Optional[BaseModel] = None,
+                 lm: Optional[CharLm] = None) -> None:
         self.sys = sysdict
         self.user = user
         self.params = params or Params()
         self.base = base
+        self.lm = lm     # 文字の言語モデル（文全体を選び直すのに使う）
+
+    def _active_lm(self) -> Optional[CharLm]:
+        p = self.params
+        return self.lm if p.use_lm and p.lm_w != 0.0 and p.lm_cands >= 2 and p.lm_beam >= 1 else None
 
     # ---- 変換 ---------------------------------------------------------
     def convert(self, reading: str, ctx: Optional[Context] = None, n_candidates: int = 8,
                 prev: str = BOS) -> list[Segment]:
         """prev：直前の語の印（user_model.prev_marker。文の頭なら <BOS>、数字のあとなら <NUM>、文の途中なら <MID>）。"""
         sc = _Scorer(self, ctx)
+        at_bos = prev == BOS
         prev, start = split_prev(prev)
         path, rd, lid = self._segment(sc, reading, prev, start)
+        lm = self._active_lm()
+        # 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
+        n_keep = max(n_candidates, self.params.lm_cands) if lm else n_candidates
         # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         # 話題の手がかりにする（その区切り自身の語は入れない）
         # 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
@@ -705,13 +726,50 @@ class Converter:
                     sc.set_local(local)
                 next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
                 cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, prev2, next_lid)
-                segs.append(Segment(rd[nd], cands[0].surface, cands[:n_candidates]))
+                segs.append(Segment(rd[nd], cands[0].surface, cands[:n_keep]))
                 prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
             if ps == 0 and passes == 2:
                 first = [(sg.reading, sg.surface, sg.candidates[0].cls) for sg in segs]
                 keys = [word_key(sg.candidates[0].surface) if sg.candidates[0].cls in CONTENT_CLASSES else None
                         for sg in segs]
+        if lm:
+            eos = reading.endswith(('。', '！', '？', '!', '?'))
+            self._choose_sentence(lm, sc.user, segs, at_bos, eos)
+            for sg in segs:
+                del sg.candidates[n_candidates:]
         return segs
+
+    def _choose_sentence(self, lm: CharLm, user: Optional[UserModel], segs: list, bos: bool, eos: bool) -> None:
+        """文全体の選び直し（engine.rs の choose_sentence と同じ）。区切りごとの上位の候補の組み合わせから、
+        文字の言語モデルで文全体を見ていちばん良いものを選び、選んだ候補を各区切りの 1 位にする。"""
+        p = self.params
+        hyps = [(0.0, [], [LM_BOS] if bos else [])]   # (値, 選んだ候補の番号, 直前の文字)
+        for sg in segs:
+            cands = sg.candidates[:p.lm_cands]
+            m = min(c.score for c in cands)
+            used = user.surfaces(sg.reading) if user else {}
+            known = [c.surface in used for c in cands]
+            nxt = []
+            for v, picks, hist in hyps:
+                for j, c in enumerate(cands):
+                    h, lp = lm.extend(hist, c.surface)
+                    chg = 0.0 if j == 0 else (p.lm_change + p.lm_user if known[0] else p.lm_change)
+                    x = v - (c.score - m) / p.temp + p.lm_w * (lp * LN_10) + p.lm_char * len(c.surface) - chg
+                    nxt.append((x, picks + [j], h))
+            nxt.sort(key=lambda t: -t[0])
+            hyps = nxt[:p.lm_beam]
+        best = None
+        for v, picks, hist in hyps:
+            x = v + p.lm_w * (lm.logp(hist, LM_EOS) * LN_10) if eos else v
+            if best is None or x > best[0]:
+                best = (x, picks)
+        if best is None:
+            return
+        for sg, j in zip(segs, best[1]):
+            if j > 0:
+                c = sg.candidates.pop(j)
+                sg.surface = c.surface
+                sg.candidates.insert(0, c)
 
     def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS, start: bool = True):
         """1 段目：辞書のコストで区切り方を決める（ビタビ法）。start：読みが文の頭から始まるか（split_prev）。"""

@@ -3,7 +3,7 @@
 //! 使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-learn]
 //!   --learn    自分の文章（.txt・.md。フォルダなら中を順に）から先に学ぶ
 //!   --model    学習をこのファイルから読み、終わるときに保存する（つけなければ、どこにも保存しない）
-//!   --no-base  基礎の記録（data/base/base.tsv）を使わない
+//!   --no-base  基礎の記録（data/base/base.tsv）と文字の言語モデル（data/base/charlm.bin）を使わない
 //!   --no-learn 確定した結果から学ばない
 
 use std::fs;
@@ -14,11 +14,12 @@ use std::time::Instant;
 use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::Analyzer;
 use kotonami_engine::base::BaseModel;
+use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params, Segment};
 use kotonami_engine::romaji::{leftover, to_kana};
 use kotonami_engine::user_model::{prev_marker, UserModel};
-use kotonami_engine::{base_file, data_dir, mozc_dir, sudachi_dic};
+use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
 
 const HELP: &str = "\
   読みをローマ字（kasawosasu）かひらがなで打って Enter → 変換の結果と候補を出す
@@ -137,6 +138,7 @@ fn parse_picks(t: &str) -> Option<Vec<(usize, usize)>> {
 struct Session<'a> {
     sysdict: &'a SystemDictionary,
     base: Option<&'a BaseModel>,
+    lm: Option<&'a CharLm>,
     analyzer: Analyzer,
     user: UserModel,
     params: Params,
@@ -172,7 +174,8 @@ impl Session<'_> {
             return;
         }
         let ctx = Context::from_text(&self.para, &mut self.analyzer, self.params.context_chars);
-        let conv = Converter::new(self.sysdict, Some(&self.user), self.params.clone()).with_base(self.base);
+        let conv =
+            Converter::new(self.sysdict, Some(&self.user), self.params.clone()).with_base(self.base).with_lm(self.lm);
         let prev = prev_marker(&self.para);
         let t = Instant::now();
         if predict {
@@ -240,6 +243,7 @@ fn main() -> Result<()> {
         }
         None
     };
+    let lm = open_charlm(&charlm_file(&data), use_base)?;
 
     let mut user = match &model {
         Some(p) if p.exists() => {
@@ -281,6 +285,7 @@ fn main() -> Result<()> {
     let mut s = Session {
         sysdict: &sysdict,
         base: base.as_ref(),
+        lm: lm.as_ref(),
         analyzer,
         user,
         params: Params::default(),

@@ -16,6 +16,8 @@
 
 pub mod analyze;
 pub mod base;
+pub mod charlm;
+pub mod corpus;
 pub mod dictionary;
 pub mod embed;
 pub mod engine;
@@ -42,6 +44,22 @@ pub fn mozc_dir(data: &Path) -> PathBuf {
 /// 基礎の記録（scripts/build_base.sh が作る）。
 pub fn base_file(data: &Path) -> PathBuf {
     data.join("base").join("base.tsv")
+}
+
+/// 文字の言語モデル（kotonami-lm が作る。文全体を選び直すのに使う）。
+pub fn charlm_file(data: &Path) -> PathBuf {
+    data.join("base").join("charlm.bin")
+}
+
+/// 文字の言語モデルを、あれば読む（--no-lm なら use を false に）。読んだら大きさを stderr に出す。
+pub fn open_charlm(path: &Path, use_lm: bool) -> anyhow::Result<Option<charlm::CharLm>> {
+    if !use_lm || !path.exists() {
+        return Ok(None);
+    }
+    let t = std::time::Instant::now();
+    let lm = charlm::CharLm::open(path)?;
+    eprintln!("（文字の言語モデル：並びの数 {:?} を {:.1} 秒で読み込み）", lm.sizes(), t.elapsed().as_secs_f64());
+    Ok(Some(lm))
 }
 
 /// SudachiDict core の辞書。
