@@ -20,6 +20,8 @@
 //!
 //! 最後に：区切りごとの上位の候補の組み合わせから、文字の言語モデル（charlm.rs）で文として自然なものを選び、
 //!   各区切りの 1 位にする（choose_sentence。1 位から変えるほど引く。区切り方は変えない）。
+//!   zenz（zenz.rs。かな漢字変換用に学習された小さな GPT-2）があれば、残った組み合わせの上位に
+//!   log P(文 | 読み, 左の文脈) を足して選び直す（choose_zenz。Rust 版とブラウザ版だけ）。
 //!
 //! Python の試作（ime/engine.py）と同じ計算を同じ順で行うので、結果も同じになる
 //! （予測変換で点が同じ候補の順だけは違うことがある。Python は読みの集合の順が実行ごとに変わる）。
@@ -38,10 +40,11 @@ use crate::analyze::{Analyzer, Unit};
 use crate::base::{BaseModel, Counts};
 use crate::charlm::{self, CharLm};
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, is_kanji_or_kata, skeleton, stem, to_kata, word_key};
 #[cfg(feature = "sudachi")]
-use crate::text::{last_chars, sentences};
+use crate::text::sentences;
+use crate::text::{has_kanji, is_kanji_or_kata, last_chars, skeleton, stem, to_kata, word_key};
 use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, MID, NUM};
+use crate::zenz::Zenz;
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -165,10 +168,19 @@ pub struct Params {
     pub lm_cands: usize,
     /// 文全体の選び直し：区切りを 1 つ進めるごとに残す組み合わせの数
     pub lm_beam: usize,
+    /// zenz（zenz.rs）：文の候補の log P(候補 | 読み, 文脈) に掛ける強さ。0 なら使わない
+    pub zenz_w: f64,
+    /// zenz：文全体の選び直しで残った組み合わせのうち、点をつける数（値の高い順）
+    pub zenz_cands: usize,
+    /// zenz：読みがこの字数より短ければ使わない（手がかりが少なく、数字のあとの「秒」などを崩しやすい）
+    pub zenz_min: usize,
+    /// zenz：左の文脈として渡す字数
+    pub zenz_ctx: usize,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
     pub use_lm: bool,
+    pub use_zenz: bool,
 }
 
 impl Default for Params {
@@ -219,10 +231,15 @@ impl Default for Params {
             lm_user: 4.0,
             lm_cands: 5,
             lm_beam: 12,
+            zenz_w: 2.0,
+            zenz_cands: 5,
+            zenz_min: 8,
+            zenz_ctx: 20,
             use_user: true,
             use_context: true,
             use_base: true,
             use_lm: true,
+            use_zenz: true,
         }
     }
 }
@@ -231,6 +248,8 @@ impl Default for Params {
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub weights: IndexMap<String, f64>,
+    /// カーソルの前の文章（context_chars 字まで）。zenz に左の文脈として渡す
+    pub text: String,
 }
 
 impl Context {
@@ -243,7 +262,13 @@ impl Context {
             let e = weights.entry(k.clone()).or_insert(0.0);
             *e = e.max(w);
         }
-        Context { weights }
+        Context { weights, text: String::new() }
+    }
+
+    /// zenz に渡す左の文脈を付ける（ブラウザ版は確定した文章を渡す）。
+    pub fn with_text(mut self, text: &str, max_chars: usize) -> Context {
+        self.text = last_chars(text, max_chars).to_string();
+        self
     }
 
     #[cfg(feature = "sudachi")]
@@ -269,7 +294,7 @@ impl Context {
                 }
             }
         }
-        Context { weights }
+        Context { weights, text: text.to_string() }
     }
 }
 
@@ -1139,12 +1164,25 @@ pub struct Converter<'a> {
     pub base: Option<&'a BaseModel>,
     /// 文字の言語モデル（文全体を選び直すのに使う）
     pub lm: Option<&'a CharLm>,
+    /// zenz（文全体の選び直しで残った候補に点をつける）
+    pub zenz: Option<&'a Zenz>,
     pub params: Params,
+}
+
+/// 選んだ組み合わせ（区切りごとの候補の番号）の候補を、各区切りの 1 位にする（ほかの候補の順はそのまま）。
+fn put_first(segs: &mut [Segment], picks: &[usize]) {
+    for (s, &j) in segs.iter_mut().zip(picks) {
+        if j > 0 {
+            let c = s.candidates.remove(j);
+            s.surface = c.surface.clone();
+            s.candidates.insert(0, c);
+        }
+    }
 }
 
 impl<'a> Converter<'a> {
     pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
-        Converter { sys, user, base: None, lm: None, params }
+        Converter { sys, user, base: None, lm: None, zenz: None, params }
     }
 
     /// 基礎の記録（一般の文章から学んだもの）を使う。
@@ -1159,10 +1197,22 @@ impl<'a> Converter<'a> {
         self
     }
 
+    /// zenz（文全体の選び直しで残った候補に点をつける。文字の言語モデルがあるときだけ効く）を使う。
+    pub fn with_zenz(mut self, zenz: Option<&'a Zenz>) -> Converter<'a> {
+        self.zenz = zenz;
+        self
+    }
+
     /// 文全体の選び直しに使う言語モデル（使わないなら None）。
     fn active_lm(&self) -> Option<&'a CharLm> {
         let p = &self.params;
         self.lm.filter(|_| p.use_lm && p.lm_w != 0.0 && p.lm_cands >= 2 && p.lm_beam >= 1)
+    }
+
+    /// zenz（使わないなら None）。
+    fn active_zenz(&self) -> Option<&'a Zenz> {
+        let p = &self.params;
+        self.zenz.filter(|_| p.use_zenz && p.zenz_w != 0.0 && p.zenz_cands >= 2)
     }
 
     // ---- 変換 ---------------------------------------------------------
@@ -1233,7 +1283,16 @@ impl<'a> Converter<'a> {
         }
         if let Some(lm) = lm {
             let eos = reading.ends_with(['。', '！', '？', '!', '?']);
-            self.choose_sentence(lm, sc.user, &mut segs, at_bos, eos);
+            let hyps = self.choose_sentence(lm, sc.user, &segs, at_bos, eos);
+            let pick = match self.active_zenz() {
+                Some(z) if hyps.len() >= 2 && reading.chars().count() >= self.params.zenz_min => {
+                    self.choose_zenz(z, ctx, reading, &segs, &hyps)
+                }
+                _ => 0,
+            };
+            if let Some((_, picks)) = hyps.get(pick) {
+                put_first(&mut segs, picks);
+            }
             for s in &mut segs {
                 s.candidates.truncate(n_candidates);
             }
@@ -1241,8 +1300,40 @@ impl<'a> Converter<'a> {
         segs
     }
 
-    /// 文全体の選び直し：区切りごとの上位の候補の組み合わせから、文字の言語モデルで文全体を見ていちばん良いものを選び、
-    /// 選んだ候補を各区切りの 1 位にする（ほかの候補の順はそのまま）。区切り方は変えない。
+    /// zenz で選ぶ：文全体の選び直しで残った組み合わせの上位 zenz_cands 個に、zenz の
+    /// log P(文 | 読み, 左の文脈) × zenz_w を足し、いちばん高いもの（同じなら値の高いほう）の番号を返す。
+    /// 文脈がなければ（ctx が None）、左の文脈なしで聞く。
+    fn choose_zenz(
+        &self,
+        z: &Zenz,
+        ctx: Option<&Context>,
+        reading: &str,
+        segs: &[Segment],
+        hyps: &[(f64, Vec<usize>)],
+    ) -> usize {
+        let p = &self.params;
+        let top = &hyps[..hyps.len().min(p.zenz_cands)];
+        let texts: Vec<String> = top
+            .iter()
+            .map(|(_, picks)| segs.iter().zip(picks).map(|(s, &j)| s.candidates[j].surface.as_str()).collect())
+            .collect();
+        let left = ctx.map(|c| last_chars(&c.text, p.zenz_ctx)).unwrap_or("");
+        let zs = z.score(reading, left, &texts);
+        let mut best = 0;
+        let mut bv = f64::NEG_INFINITY;
+        for (i, ((v, _), zv)) in top.iter().zip(&zs).enumerate() {
+            let x = v + p.zenz_w * zv;
+            if x > bv {
+                bv = x;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// 文全体の選び直し：区切りごとの上位の候補の組み合わせを、文字の言語モデルで文全体を見て値をつけ、
+    /// 値の高い順に返す（組み合わせ = 区切りごとに選んだ候補の番号）。convert が 1 番目（zenz があれば
+    /// choose_zenz が選んだもの）を各区切りの 1 位にする（ほかの候補の順はそのまま）。区切り方は変えない。
     ///
     /// 組み合わせの値は、区切りごとの（1 位との点の差 ÷ temp。候補の確率の対数に当たる）の和に、
     /// lm_w × ln P(文の文字の並び) と lm_char × 字数を足し、1 位から変えた区切りごとに lm_change を引いたもの
@@ -1250,7 +1341,14 @@ impl<'a> Converter<'a> {
     ///
     /// 区切りを前から 1 つずつ進め、値の高い順に lm_beam 個を残す（同じ値なら先に作ったほう）。
     /// 文の頭（bos）なら <s> から読み、読みが 。！？ で終わる（eos）なら最後に </s> の確率も足す。
-    fn choose_sentence(&self, lm: &CharLm, user: Option<&UserModel>, segs: &mut [Segment], bos: bool, eos: bool) {
+    fn choose_sentence(
+        &self,
+        lm: &CharLm,
+        user: Option<&UserModel>,
+        segs: &[Segment],
+        bos: bool,
+        eos: bool,
+    ) -> Vec<(f64, Vec<usize>)> {
         let p = &self.params;
         // (値, 選んだ候補の番号, 直前の文字)
         let mut hyps: Vec<(f64, Vec<usize>, Vec<u32>)> =
@@ -1283,23 +1381,13 @@ impl<'a> Converter<'a> {
             next.truncate(p.lm_beam);
             hyps = next;
         }
-        let mut best: Option<(f64, &Vec<usize>)> = None;
-        for (v, picks, hist) in &hyps {
-            let x = if eos { v + p.lm_w * (lm.logp(hist, charlm::EOS) * LN_10) } else { *v };
-            if best.is_none_or(|b| x > b.0) {
-                best = Some((x, picks));
-            }
-        }
-        let Some((_, picks)) = best else {
-            return;
-        };
-        for (s, &j) in segs.iter_mut().zip(picks) {
-            if j > 0 {
-                let c = s.candidates.remove(j);
-                s.surface = c.surface.clone();
-                s.candidates.insert(0, c);
-            }
-        }
+        let mut fin: Vec<(f64, Vec<usize>)> = hyps
+            .into_iter()
+            .map(|(v, picks, hist)| (if eos { v + p.lm_w * (lm.logp(&hist, charlm::EOS) * LN_10) } else { v }, picks))
+            .collect();
+        // 値の高い順（同じ値なら先に作ったほう。1 番目が、値がいちばん高いうちで最初のもの）
+        fin.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        fin
     }
 
     /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
@@ -1591,7 +1679,9 @@ mod tests {
         let pick = |p: Params, user: Option<&UserModel>| {
             let conv = Converter::new(&sys, None, p);
             let mut s = segs();
-            conv.choose_sentence(&lm, user, &mut s, true, false);
+            let hyps = conv.choose_sentence(&lm, user, &s, true, false);
+            assert!(hyps.windows(2).all(|w| w[0].0 >= w[1].0));
+            super::put_first(&mut s, &hyps[0].1);
             assert_eq!(s[0].surface, s[0].candidates[0].surface);
             (s[0].surface.clone(), s[0].candidates.len())
         };

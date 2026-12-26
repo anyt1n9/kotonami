@@ -5,6 +5,9 @@
 #   ページが読み込むときに広げる。どの zip にもライセンスの表示（licenses/）を一緒に入れる。
 #   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
 #   基礎の記録がなければ、辞書だけで動くページになる（文字の言語モデル data/base/charlm.bin も、なければ使わない）。
+#   zenz（文の候補に点をつける小さな言語モデル）は、data/zenz-web/ に置いてあれば入れる（scripts/get_zenz.sh xsmall data/zenz-web。
+#   約 40MB。重みは 20MiB ずつに切って、別の zip（data/kotonami-zenz-*.zip）にまとめる。ページは辞書を読み終えて使えるように
+#   なってから、うしろで読み込む）。基礎の記録がなければ入れない。
 # 先に scripts/fetch_data.sh（辞書）と、使うなら scripts/build_base.sh（基礎の記録）を動かしておく。
 # rustup・cargo・python3 を使う。
 set -euo pipefail
@@ -14,11 +17,13 @@ min="${MIN:-10}"
 out=web/dist
 mozc=data/mozc
 base=data/base
+zenz="${ZENZ:-data/zenz-web}"
 
 [ -s "$mozc/dictionary00.txt" ] || { echo "辞書がありません。先に scripts/fetch_data.sh を動かしてください" >&2; exit 1; }
 
 rustup target add wasm32-unknown-unknown >/dev/null
-cargo build -p kotonami-web --target wasm32-unknown-unknown --profile web
+# SIMD（128 ビット）を使う（zenz の計算が数倍速くなる。Chrome・Edge 91・Firefox 89・Safari 16.4 以降で使える）
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p kotonami-web --target wasm32-unknown-unknown --profile web
 
 rm -rf "$out"
 mkdir -p "$out/data" "$out/licenses"
@@ -75,6 +80,21 @@ if [ -s "$base/base.tsv" ] && [ -s "$base/charlm.bin" ]; then
   fi
 fi
 
+if [ -s "$base/base.tsv" ] && [ -s "$zenz/model.safetensors" ]; then
+  # zenz は重みを変えずに入れる。1 つの zip に入るように、重みのファイルを 20MiB ずつに切る（ページがつないで戻す）
+  split -b 20M -d -a 1 "$zenz/model.safetensors" "$tmp/zenz.safetensors."
+  cp "$zenz/config.json" "$tmp/zenz-config.json"
+  cp "$zenz/vocab.json" "$tmp/zenz-vocab.json"
+  cp "$zenz/merges.txt" "$tmp/zenz-merges.txt"
+  cp "$zenz/README.md" "$out/licenses/zenz-README.md"
+  {
+    cat "$zenz/SOURCE.txt"
+    echo
+    echo "ブラウザ版（data/kotonami-zenz-*.zip）は、model.safetensors を 20MiB ずつに切ったもの（zenz.safetensors.0 から順につなぐと元に戻る）と、"
+    echo "config.json・vocab.json・merges.txt（zenz-config.json などと名前を変えただけ）。"
+  } > "$out/licenses/zenz-SOURCE.txt"
+fi
+
 # エンジン（WebAssembly）に入っている部品（kotonami 自身を除く）。ライセンスの全文を 1 つのファイルにまとめる
 python3 - "$out" <<'PY'
 import json, os, subprocess, sys
@@ -107,13 +127,16 @@ with open(os.path.join(out, 'licenses', 'engine-THIRD-PARTY.txt'), 'w', encoding
 PY
 
 # zip にまとめる（ページが読み込む順に。ライセンスの表示も入れる）と、ページが読む目録（manifest.json）。
-# 置き場によっては 1 つのファイルの大きさに上限があるので、1 つ 30MiB までの zip に分ける（ファイルは切らない。
-# どの zip にもライセンスの表示を入れる）。ページはすべての zip を読んで、中身の一覧をあわせる
+# 置き場によっては 1 つのファイルの大きさに上限があるので、1 つ 30MiB までの zip に分ける（zenz の重みのほかは、ファイルは切らない。
+# どの zip にもライセンスの表示を入れる）。ページはすべての zip を読んで、中身の一覧をあわせる。zenz は別の zip にする
 python3 - "$tmp" "$out" <<'PY'
 import json, os, sys, zipfile, zlib
 tmp, out = sys.argv[1:]
 limit = 30 << 20
 names = [n for n in ('id.def', 'conn.bin', 'dict.txt', 'base.tsv', 'charlm.bin') if os.path.exists(os.path.join(tmp, n))]
+znames = sorted(n for n in os.listdir(tmp) if n.startswith('zenz.safetensors.'))
+if znames:
+    znames += ['zenz-config.json', 'zenz-vocab.json', 'zenz-merges.txt']
 lic = os.path.join(out, 'licenses')
 lics = [('licenses/' + n, os.path.join(lic, n)) for n in sorted(os.listdir(lic))]
 
@@ -125,33 +148,43 @@ def packed(path):
         return len(c.compress(fh.read()) + c.flush()) + 200
 
 
-groups, size = [], limit
+def pack(names, stem):
+    """names を 1 つ limit までの zip（data/STEM-1.zip …）に分けて書く。zip の名前の並びと、大きさの合計を返す"""
+    groups, size = [], limit
+    for n in names:
+        s = packed(os.path.join(tmp, n))
+        if s + lic_size > limit:
+            sys.exit(f'{n} が zip で {s} バイトになり、1 つの zip の上限 {limit} を超えます')
+        if size + s > limit:
+            groups.append([])
+            size = lic_size
+        groups[-1].append(n)
+        size += s
+    parts, total = [], 0
+    for i, g in enumerate(groups):
+        name = f'data/{stem}-{i + 1}.zip'
+        with zipfile.ZipFile(os.path.join(out, name), 'w') as zf:
+            for n, p in [(n, os.path.join(tmp, n)) for n in g] + lics:
+                info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))  # 中身が同じなら同じ zip になるように
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(p, 'rb') as fh:
+                    zf.writestr(info, fh.read(), compresslevel=9)
+        parts.append(name)
+        total += os.path.getsize(os.path.join(out, name))
+    return parts, total
+
+
 lic_size = sum(packed(p) for _, p in lics)
-for n in names:
-    s = packed(os.path.join(tmp, n))
-    if s + lic_size > limit:
-        sys.exit(f'{n} が zip で {s} バイトになり、1 つの zip の上限 {limit} を超えます')
-    if size + s > limit:
-        groups.append([])
-        size = lic_size
-    groups[-1].append(n)
-    size += s
 for old in os.listdir(os.path.join(out, 'data')):
-    if old.startswith('kotonami-data') and old.endswith(('.zip', '.bin')):
+    if old.startswith('kotonami-') and old.endswith(('.zip', '.bin')):
         os.remove(os.path.join(out, 'data', old))
-parts, total = [], 0
-for i, g in enumerate(groups):
-    name = f'data/kotonami-data-{i + 1}.zip'
-    with zipfile.ZipFile(os.path.join(out, name), 'w') as zf:
-        for n, p in [(n, os.path.join(tmp, n)) for n in g] + lics:
-            info = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))  # 中身が同じなら同じ zip になるように
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with open(p, 'rb') as fh:
-                zf.writestr(info, fh.read(), compresslevel=9)
-    parts.append(name)
-    total += os.path.getsize(os.path.join(out, name))
+parts, total = pack(names, 'kotonami-data')
+man = {'parts': parts, 'bytes': total, 'files': names}
+if znames:
+    zparts, ztotal = pack(znames, 'kotonami-zenz')
+    man['zenz'] = {'parts': zparts, 'bytes': ztotal, 'files': znames}
 with open(os.path.join(out, 'data', 'manifest.json'), 'w', encoding='utf-8') as fh:
-    json.dump({'parts': parts, 'bytes': total, 'files': names}, fh, ensure_ascii=False)
+    json.dump(man, fh, ensure_ascii=False)
 PY
 
 ls -l "$out/data" "$out/kotonami.wasm"

@@ -74,7 +74,7 @@ dl.keys dd{margin:0}
 .stats b{font:700 26px/1.1 "Zen Old Mincho",serif;color:var(--ai);display:block}
 .stats div{font-size:13px;color:var(--sub)}
 label.sw{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
-label.sw input{width:20px;height:20px;accent-color:var(--ai)}
+label.sw input{width:20px;height:20px;flex:none;accent-color:var(--ai)}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .row input[type=text]{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);flex:1 1 140px}
 .note{font-size:14px;color:var(--sub);margin:8px 0 0}
@@ -141,6 +141,7 @@ footer .wrap{padding-block:16px 28px}
       <div class="stats" id="stats"></div>
       <label class="sw"><input type="checkbox" id="optLearn" checked> 確定した変換から学ぶ</label>
       <label class="sw"><input type="checkbox" id="optBase" checked> 基礎の記録（多くの人の書き方）を使う</label>
+      <label class="sw"><input type="checkbox" id="optZenz" checked> zenz で文全体を選び直す<span id="zenzState" class="note"></span></label>
       <div class="row"><input type="text" id="forgetWord" placeholder="忘れさせる語（例 観賞）" aria-label="忘れさせる語"><button id="bForget">忘れる</button></div>
       <div class="row">
         <button id="bExport">学習を書き出す</button>
@@ -168,6 +169,7 @@ footer .wrap{padding-block:16px 28px}
       <p class="note">変換は、このページが読み込んだエンジン（WebAssembly）と辞書で、ブラウザの中だけで行います。打った文章・学習をどこかへ送ることはありません。ブラウザ版は形態素解析を入れていないので、自分の文章から学ぶときは、辞書を表記から引いて語と読みに分けます（パソコン版の形態素解析より、読みを少し間違えやすい）。区切りの長さを変えることも、まだできません。</p>
       <p class="note">辞書：Mozc のオープンソース版の辞書（BSD-3-Clause。IPAdic・沖縄辞書を含む。<a href="licenses/mozc-LICENSE.txt">LICENSE</a>・<a href="licenses/mozc-README.txt">README</a>）。<br>
       基礎の記録：Wiki-40B（Wikipedia の記事、CC BY-SA 3.0）と青空文庫の著作権の切れた作品と Tatoeba の日本語の文（CC BY 2.0 FR）と Mozilla Common Voice の日本語の文（CC0）から数えた表。ブラウザ版はさらに回数の少ない行を捨てたもの。CC BY-SA 3.0（<a href="licenses/base-SOURCE.txt">出典と変更</a>・<a href="licenses/base-LICENSE-wiki40b.txt">ライセンス</a>・<a href="licenses/base-AOZORA-WORKS.txt">使った作品と入力者・校正者</a>・<a href="licenses/base-TATOEBA-CONTRIBUTORS.txt">Tatoeba の投稿者</a>）。<br>
+      zenz：Keita Miwa さんの zenz-v2.5-xsmall（CC BY-SA 4.0。重みは変えずに使う。<a href="licenses/zenz-SOURCE.txt">出典</a>・<a href="licenses/zenz-README.md">配布元の説明</a>・<a href="https://creativecommons.org/licenses/by-sa/4.0/">ライセンス</a>）。8 字以上の読みで、文全体の候補の上位 5 つから選び直します。<br>
       エンジンの部品：<a href="licenses/engine-THIRD-PARTY.txt">ライセンスの一覧</a>。ソース：<a href="https://github.com/anyt1n9/kotonami">github.com/anyt1n9/kotonami</a></p>
     </section>
   </aside>

@@ -95,10 +95,17 @@ class Params:
     lm_user: float = 4.0       # 文全体の選び直し：区切りの 1 位があなたの記録にある書き方なら、変えるときにさらに引く分
     lm_cands: int = 5          # 文全体の選び直し：区切りごとに見る候補の数
     lm_beam: int = 12          # 文全体の選び直し：区切りを 1 つ進めるごとに残す組み合わせの数
+    # zenz（文全体の候補の上位に、小さな言語モデルで点をつける）は Rust 版とブラウザ版だけ（engine/src/zenz.rs）。
+    # 同じ強さの JSON を読めるように名前だけ置く。Python の試作では使わない（Rust 版の --no-zenz と同じ結果になる）
+    zenz_w: float = 2.0
+    zenz_cands: int = 5
+    zenz_min: int = 8
+    zenz_ctx: int = 20
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True
     use_lm: bool = True
+    use_zenz: bool = True
 
 
 @dataclass

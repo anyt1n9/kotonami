@@ -5,7 +5,9 @@
 //! - [`analyze`]：文章を読みと表記に分ける（Sudachi）
 //! - [`reverse`]：辞書を表記から引いて、文章に読みをつける（形態素解析の代わり。ブラウザ版が自分の文章から学ぶ）
 //! - [`user_model`]：あなたの書き方を覚える（頻度・直前の語・話題・自分の辞書）。保存・消す
-//! - [`engine`]：変換（1 段目：区切り方、2 段目：候補の並べ直し）と予測変換
+//! - [`engine`]：変換（1 段目：区切り方、2 段目：候補の並べ直し、最後に文全体の選び直し）と予測変換
+//! - [`charlm`]：文字の言語モデル（文全体を選び直すのに使う）
+//! - [`zenz`]：zenz（かな漢字変換用の小さな GPT-2）で文の候補に点をつける
 //! - [`eval`]：精度を測る
 //! - [`romaji`]：ローマ字をひらがなに直す
 //!
@@ -28,6 +30,7 @@ pub mod reverse;
 pub mod romaji;
 pub mod text;
 pub mod user_model;
+pub mod zenz;
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +52,22 @@ pub fn base_file(data: &Path) -> PathBuf {
 /// 文字の言語モデル（kotonami-lm が作る。文全体を選び直すのに使う）。
 pub fn charlm_file(data: &Path) -> PathBuf {
     data.join("base").join("charlm.bin")
+}
+
+/// zenz の置き場所（scripts/get_zenz.sh が重みなどを置く）。
+pub fn zenz_dir(data: &Path) -> PathBuf {
+    data.join("zenz")
+}
+
+/// zenz を、あれば読む（--no-zenz なら use を false に）。読んだらかかった時間を stderr に出す。
+pub fn open_zenz(dir: &Path, use_zenz: bool) -> anyhow::Result<Option<zenz::Zenz>> {
+    if !use_zenz || !dir.join("model.safetensors").exists() {
+        return Ok(None);
+    }
+    let t = std::time::Instant::now();
+    let z = zenz::Zenz::open(dir)?;
+    eprintln!("（zenz：{} を {:.1} 秒で読み込み）", dir.display(), t.elapsed().as_secs_f64());
+    Ok(Some(z))
 }
 
 /// 文字の言語モデルを、あれば読む（--no-lm なら use を false に）。読んだら大きさを stderr に出す。

@@ -322,7 +322,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Context::from_keys(&keys, n)
+        Context::from_keys(&keys, n).with_text(text, max_chars)
     }
 
     /// 語の芯の重みだけを見る（試験用）。

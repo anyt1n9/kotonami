@@ -65,26 +65,32 @@ function unzipList(buf) {
   return out;
 }
 
-// zip の 1 つを広げながら、エンジンの置き場に直接書いて渡す
+// zip の中身を広げながら、エンジンの置き場に直接書いて渡す（いくつかに切ってあるものは、順につないで 1 つにする）
 async function putData(kind, ent) {
-  const p = W.kn_alloc(ent.size);
-  if (ent.method === 0) {
-    new Uint8Array(W.memory.buffer, p, ent.size).set(ent.data);
-  } else if (ent.method === 8) {
-    const r = new Blob([ent.data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
-    let o = 0;
-    for (;;) {
-      const { done, value } = await r.read();
-      if (done) break;
-      if (o + value.length > ent.size) throw new Error('データの大きさが合いません');
-      new Uint8Array(W.memory.buffer, p + o, value.length).set(value);
-      o += value.length;
+  const list = Array.isArray(ent) ? ent : [ent];
+  const size = list.reduce((a, e) => a + e.size, 0);
+  const p = W.kn_alloc(size);
+  let at = p;
+  for (const e of list) {
+    if (e.method === 0) {
+      new Uint8Array(W.memory.buffer, at, e.size).set(e.data);
+    } else if (e.method === 8) {
+      const r = new Blob([e.data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+      let o = 0;
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        if (o + value.length > e.size) throw new Error('データの大きさが合いません');
+        new Uint8Array(W.memory.buffer, at + o, value.length).set(value);
+        o += value.length;
+      }
+      if (o !== e.size) throw new Error('データの大きさが合いません');
+    } else {
+      throw new Error('知らない圧縮の形です（' + e.method + '）');
     }
-    if (o !== ent.size) throw new Error('データの大きさが合いません');
-  } else {
-    throw new Error('知らない圧縮の形です（' + ent.method + '）');
+    at += e.size;
   }
-  const len = W.kn_put(kind, p, ent.size);
+  const len = W.kn_put(kind, p, size);
   const r = JSON.parse(dec.decode(new Uint8Array(W.memory.buffer, W.kn_result(), len)));
   if (r.error) throw new Error(r.error);
   return r;
@@ -95,7 +101,10 @@ const mb = n => (n / 1048576).toFixed(1);
 
 async function boot() {
   const text = $('loadtext'), bar = $('bar'), sub = $('loadsub');
-  if (typeof DecompressionStream === 'undefined') throw new Error('このブラウザは古いため動きません（新しい Chrome・Edge・Firefox・Safari で開いてください）');
+  // エンジンは WebAssembly の SIMD を使う。使えるかを、v128 の定数を返すだけの小さなモジュールで確かめる
+  const simd = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 22, 1, 20, 0, 253, 12,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
+  if (typeof DecompressionStream === 'undefined' || !WebAssembly.validate(simd)) throw new Error('このブラウザは古いため動きません（新しい Chrome・Edge・Firefox・Safari で開いてください）');
   const man = await (await fetch('data/manifest.json')).json();
   const wasmRes = await fetch('kotonami.wasm');
   if (!wasmRes.ok) throw new Error('kotonami.wasm を読めません');
@@ -132,6 +141,33 @@ async function boot() {
   render();
   stats();
   if (!touch) paper.focus();
+  loadZenz(man.zenz).catch(e => { $('zenzState').textContent = '（読み込めませんでした：' + e.message + '）'; });
+}
+
+// zenz（文の候補に点をつける小さな言語モデル）は、変換が使えるようになってから、うしろで読み込む。
+// 読み終わるまでは zenz なしで変換する
+async function loadZenz(z) {
+  const state = $('zenzState');
+  if (!z) { state.textContent = '（このページには入っていません）'; $('optZenz').checked = false; $('optZenz').disabled = true; return; }
+  const ents = {};
+  let done = 0;
+  for (const url of z.parts) {
+    const zip = await fetchBytes(url, n => { state.textContent = `（読み込み中 ${mb(done + n)} / ${mb(z.bytes)} MB）`; });
+    done += zip.length;
+    Object.assign(ents, unzipList(zip));
+  }
+  state.textContent = '（組み立て中）';
+  await paint();
+  const pieces = z.files.filter(n => n.startsWith('zenz.safetensors.')).map(n => ents[n]);
+  if (!pieces.length || pieces.some(e => !e)) throw new Error('zenz の重みがそろっていません');
+  for (const [kind, name] of [[6, 'zenz-config.json'], [7, 'zenz-vocab.json'], [8, 'zenz-merges.txt']]) {
+    if (!ents[name]) throw new Error(name + ' がありません');
+    await putData(kind, ents[name]);
+  }
+  const r = await putData(5, pieces);
+  if (!r.zenz) throw new Error('zenz を組み立てられませんでした');
+  call({ cmd: 'set', zenz: $('optZenz').checked });
+  state.textContent = '';
 }
 
 // ---- 保存（このブラウザの中だけ） ------------------------------------------
@@ -459,6 +495,7 @@ for (const [id, f] of Object.entries(act)) {
 // ---- 学習・文章の操作 ------------------------------------------------------
 $('optLearn').addEventListener('change', e => ready && call({ cmd: 'set', learn: e.target.checked }));
 $('optBase').addEventListener('change', e => ready && call({ cmd: 'set', base: e.target.checked }));
+$('optZenz').addEventListener('change', e => ready && call({ cmd: 'set', zenz: e.target.checked }));
 $('bForget').addEventListener('click', () => {
   const w = $('forgetWord').value.trim();
   if (!ready || !w) return;

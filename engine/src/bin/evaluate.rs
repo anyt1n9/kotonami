@@ -11,6 +11,8 @@
 //! 学習した記録を保存して見るときは --save-model 学習.json（Python の試作と同じ形）。
 //! 基礎の記録は data/base/base.tsv があれば使う（--base で別のファイル、--no-base で使わない）。
 //! 文字の言語モデル（文全体を選び直す）は data/base/charlm.bin があれば使う（--lm で別のファイル、--no-lm で使わない）。
+//! zenz（文の候補に点をつける）は data/zenz/ にあれば使う（--zenz で別の置き場所、--no-zenz で使わない。
+//! --zenz-threads で計算に使うスレッドの数。取ってくるのは scripts/get_zenz.sh）。
 //! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 //! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
@@ -31,7 +33,7 @@ use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::reverse::Reader;
 use kotonami_engine::user_model::UserModel;
-use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
+use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
 
 struct Args {
     train: Vec<PathBuf>,
@@ -43,6 +45,9 @@ struct Args {
     no_base: bool,
     lm: Option<PathBuf>,
     no_lm: bool,
+    zenz: Option<PathBuf>,
+    no_zenz: bool,
+    zenz_threads: Option<usize>,
     conds: String,
     docs: bool,
     whole: bool,
@@ -56,6 +61,7 @@ fn parse_args() -> Result<Args> {
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
     let (mut reverse, mut variants, mut lm, mut no_lm) = (false, false, None, false);
+    let (mut zenz, mut no_zenz, mut zenz_threads) = (None, false, None);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -76,6 +82,16 @@ fn parse_args() -> Result<Args> {
             "--no-base" => no_base = true,
             "--lm" => lm = Some(PathBuf::from(it.next().context("--lm のあとにファイルがありません")?)),
             "--no-lm" => no_lm = true,
+            "--zenz" => zenz = Some(PathBuf::from(it.next().context("--zenz のあとに置き場所がありません")?)),
+            "--no-zenz" => no_zenz = true,
+            "--zenz-threads" => {
+                zenz_threads = Some(
+                    it.next()
+                        .context("--zenz-threads のあとに数がありません")?
+                        .parse()
+                        .context("--zenz-threads は数です")?,
+                )
+            }
             "--conds" => conds = it.next().context("--conds のあとに条件（ABCDE）がありません")?,
             "--docs" => docs = true,
             "--whole" => whole = true,
@@ -95,6 +111,9 @@ fn parse_args() -> Result<Args> {
         no_base,
         lm,
         no_lm,
+        zenz,
+        no_zenz,
+        zenz_threads,
         conds,
         docs,
         whole,
@@ -138,6 +157,16 @@ fn main() -> Result<()> {
     let lm = open_charlm(&lm_path, !args.no_lm)?;
     if lm.is_none() {
         eprintln!("文字の言語モデル：使わない");
+    }
+    let zenz_path = args.zenz.clone().unwrap_or_else(|| zenz_dir(&data));
+    if args.zenz.is_some() && !zenz_path.join("model.safetensors").exists() {
+        bail!("{} に zenz の重みがありません", zenz_path.display());
+    }
+    let mut zenz = open_zenz(&zenz_path, !args.no_zenz)?;
+    match (&mut zenz, args.zenz_threads) {
+        (None, _) => eprintln!("zenz：使わない"),
+        (Some(z), Some(n)) => z.set_threads(n),
+        _ => {}
     }
     let index = args.reverse.then(|| sysdict.surface_index());
     let reader = index.as_ref().map(|i| Reader::new(&sysdict, i, base.as_ref()));
@@ -195,6 +224,7 @@ fn main() -> Result<()> {
             reader.as_ref(),
             base.as_ref(),
             lm.as_ref(),
+            zenz.as_ref(),
             u,
             &test,
             &with(kv)?,

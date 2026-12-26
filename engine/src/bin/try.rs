@@ -1,9 +1,10 @@
 //! 試し打ち：読み（ローマ字かひらがな）を打つと、変換の結果と候補を出す。確定した結果から、打ちながら学ぶ。
 //!
-//! 使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-learn]
+//! 使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-learn]
 //!   --learn    自分の文章（.txt・.md。フォルダなら中を順に）から先に学ぶ
 //!   --model    学習をこのファイルから読み、終わるときに保存する（つけなければ、どこにも保存しない）
-//!   --no-base  基礎の記録（data/base/base.tsv）と文字の言語モデル（data/base/charlm.bin）を使わない
+//!   --no-base  基礎の記録（data/base/base.tsv）・文字の言語モデル（data/base/charlm.bin）・zenz を使わない
+//!   --no-zenz  zenz（data/zenz/。scripts/get_zenz.sh で取ってくる）を使わない
 //!   --no-learn 確定した結果から学ばない
 
 use std::fs;
@@ -19,7 +20,8 @@ use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params, Segment};
 use kotonami_engine::romaji::{leftover, to_kana};
 use kotonami_engine::user_model::{prev_marker, UserModel};
-use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
+use kotonami_engine::zenz::Zenz;
+use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
 
 const HELP: &str = "\
   読みをローマ字（kasawosasu）かひらがなで打って Enter → 変換の結果と候補を出す
@@ -139,6 +141,7 @@ struct Session<'a> {
     sysdict: &'a SystemDictionary,
     base: Option<&'a BaseModel>,
     lm: Option<&'a CharLm>,
+    zenz: Option<&'a Zenz>,
     analyzer: Analyzer,
     user: UserModel,
     params: Params,
@@ -174,8 +177,10 @@ impl Session<'_> {
             return;
         }
         let ctx = Context::from_text(&self.para, &mut self.analyzer, self.params.context_chars);
-        let conv =
-            Converter::new(self.sysdict, Some(&self.user), self.params.clone()).with_base(self.base).with_lm(self.lm);
+        let conv = Converter::new(self.sysdict, Some(&self.user), self.params.clone())
+            .with_base(self.base)
+            .with_lm(self.lm)
+            .with_zenz(self.zenz);
         let prev = prev_marker(&self.para);
         let t = Instant::now();
         if predict {
@@ -208,6 +213,7 @@ impl Session<'_> {
 
 fn main() -> Result<()> {
     let (mut learn_paths, mut model, mut use_base, mut learn) = (Vec::new(), None, true, true);
+    let mut no_zenz = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -216,9 +222,10 @@ fn main() -> Result<()> {
             }
             "--model" => model = Some(PathBuf::from(it.next().context("--model のあとにファイルがありません")?)),
             "--no-base" => use_base = false,
+            "--no-zenz" => no_zenz = true,
             "--no-learn" => learn = false,
             "-h" | "--help" => {
-                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-learn]\n{HELP}");
+                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-learn]\n{HELP}");
                 return Ok(());
             }
             s => bail!("知らない引数です：{s}（--help で使い方）"),
@@ -244,6 +251,7 @@ fn main() -> Result<()> {
         None
     };
     let lm = open_charlm(&charlm_file(&data), use_base)?;
+    let zenz = open_zenz(&zenz_dir(&data), use_base && !no_zenz)?;
 
     let mut user = match &model {
         Some(p) if p.exists() => {
@@ -286,6 +294,7 @@ fn main() -> Result<()> {
         sysdict: &sysdict,
         base: base.as_ref(),
         lm: lm.as_ref(),
+        zenz: zenz.as_ref(),
         analyzer,
         user,
         params: Params::default(),

@@ -19,6 +19,7 @@ use crate::engine::{Context, Converter, Params};
 use crate::reverse::Reader;
 use crate::text::{has_kanji, is_hira, is_kata, last_chars, sentences, splitlines};
 use crate::user_model::{prev_marker, UserModel};
+use crate::zenz::Zenz;
 
 /// 句の区切りにする品詞（記号・空白）。
 const BREAK_POS: [&str; 3] = ["補助記号", "空白", "記号"];
@@ -299,6 +300,7 @@ pub fn run(
     reader: Option<&Reader>,
     base: Option<&BaseModel>,
     lm: Option<&CharLm>,
+    zenz: Option<&Zenz>,
     start: Option<&UserModel>,
     test: &[(Vec<Item>, String)],
     params: &Params,
@@ -312,7 +314,8 @@ pub fn run(
     let t0 = Instant::now();
     for (items, line) in test {
         {
-            let conv = Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base).with_lm(lm);
+            let conv =
+                Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base).with_lm(lm).with_zenz(zenz);
             for it in items {
                 let ctx = match (params.use_context && user.is_some(), reader) {
                     (false, _) => None,

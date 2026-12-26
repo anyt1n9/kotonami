@@ -6,8 +6,9 @@
 //!
 //! ページとのやりとり（wasm32 の関数。文字は UTF-8）：
 //! - `kn_alloc(len) -> ptr`：len バイトの置き場を作る（中身は 0）。ページが書き込んで、次の関数に渡す
-//! - `kn_put(kind, ptr, len) -> len`：データを渡す（0 = id.def、1 = 辞書、2 = つながりのコスト（i16 の並び）、3 = 基礎の記録）。
-//!   辞書の 3 つがそろったところで辞書を組み立てる。置き場はここで引き取る。答え（JSON）の長さを返す
+//! - `kn_put(kind, ptr, len) -> len`：データを渡す（0 = id.def、1 = 辞書、2 = つながりのコスト（i16 の並び）、3 = 基礎の記録、
+//!   4 = 文字の言語モデル、5〜8 = zenz の重み（safetensors）・config.json・vocab.json・merges.txt）。
+//!   辞書の 3 つ、zenz の 4 つがそろったところで組み立てる。置き場はここで引き取る。答え（JSON）の長さを返す
 //! - `kn_call(ptr, len) -> len`：JSON の命令 {"cmd": …} を実行し、答え（JSON）の長さを返す。命令の置き場は引き取る
 //! - `kn_result() -> ptr`：直前の答えの置き場
 
@@ -23,6 +24,7 @@ use kotonami_engine::reverse::Reader;
 use kotonami_engine::romaji::{leftover, to_kana};
 use kotonami_engine::text::has_kanji;
 use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, UserModel, BOS, NUM};
+use kotonami_engine::zenz::{Format, Zenz};
 use serde_json::{json, Value};
 
 /// 変換で返す候補の数（ページは 9 つずつ見せる）。
@@ -61,12 +63,17 @@ struct State {
     base: Option<BaseModel>,
     /// 文字の言語モデル（文全体を選び直す。基礎の記録を使う設定のときだけ使う）
     lm: Option<CharLm>,
+    /// zenz（文の候補に点をつける。基礎の記録を使う設定で、use_zenz のときだけ使う）
+    zenz: Option<Zenz>,
+    /// zenz を組み立てる前の 4 つ（重み・config.json・vocab.json・merges.txt）
+    zenz_parts: (Option<Vec<u8>>, Option<String>, Option<String>, Option<String>),
     user: UserModel,
     /// この段落で学ぶ前の学習（段落の中の確定を取り消すときに、ここから学び直す）
     snap: Option<UserModel>,
     params: Params,
     learn: bool,
     use_base: bool,
+    use_zenz: bool,
     para: Vec<Chunk>,
     /// 直前の変換の結果（確定するときに番号で選ぶ）
     last: Vec<Segment>,
@@ -81,7 +88,7 @@ struct State {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State { learn: true, use_base: true, ..Default::default() });
+    static STATE: RefCell<State> = RefCell::new(State { learn: true, use_base: true, use_zenz: true, ..Default::default() });
     static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -194,7 +201,17 @@ impl State {
                 self.lm = Some(lm);
                 return Ok(json!({"lm": {"sizes": sizes}}));
             }
+            5 => self.zenz_parts.0 = Some(bytes),
+            6 => self.zenz_parts.1 = Some(text(bytes)?),
+            7 => self.zenz_parts.2 = Some(text(bytes)?),
+            8 => self.zenz_parts.3 = Some(text(bytes)?),
             _ => bail!("知らないデータの種類です：{kind}"),
+        }
+        if let (Some(_), Some(_), Some(_), Some(_)) = &self.zenz_parts {
+            let (st, cfg, vocab, merges) = std::mem::take(&mut self.zenz_parts);
+            let (st, cfg, vocab, merges) = (st.unwrap(), cfg.unwrap(), vocab.unwrap(), merges.unwrap());
+            self.zenz = Some(Zenz::parse(&st, &cfg, &vocab, &merges, Format::V2)?);
+            return Ok(json!({"zenz": true}));
         }
         if self.id_def.is_some() && self.dict.is_some() && self.conn.is_some() {
             let (id_def, dict, conn) =
@@ -225,13 +242,17 @@ impl State {
                 keys.extend(c.keys.iter().map(|k| (k.clone(), pos)));
             }
         }
-        Context::from_keys(&keys, n)
+        Context::from_keys(&keys, n).with_text(&self.para_text(), self.params.context_chars)
     }
 
     fn converter(&self) -> Result<Converter<'_>> {
         // 学ばない設定でも、覚えたものは変換に使う
         let (base, lm) = if self.use_base { (self.base.as_ref(), self.lm.as_ref()) } else { (None, None) };
-        Ok(Converter::new(self.sys()?, Some(&self.user), self.params.clone()).with_base(base).with_lm(lm))
+        let zenz = self.zenz.as_ref().filter(|_| self.use_base && self.use_zenz);
+        Ok(Converter::new(self.sys()?, Some(&self.user), self.params.clone())
+            .with_base(base)
+            .with_lm(lm)
+            .with_zenz(zenz))
     }
 
     /// 確定した区切りを、この段落に足す（学ぶ設定なら学ぶ）。
@@ -427,7 +448,11 @@ impl State {
                 if let Some(b) = cmd["base"].as_bool() {
                     self.use_base = b;
                 }
-                json!({"learn": self.learn, "base": self.use_base, "has_base": self.base.is_some()})
+                if let Some(b) = cmd["zenz"].as_bool() {
+                    self.use_zenz = b;
+                }
+                json!({"learn": self.learn, "base": self.use_base, "has_base": self.base.is_some(),
+                       "zenz": self.use_zenz, "has_zenz": self.zenz.is_some()})
             }
             "export" => {
                 self.dirty = false;

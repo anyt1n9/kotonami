@@ -14,15 +14,17 @@
 | `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・かなと漢字の書き分け・話題・自分の辞書）。保存・消す |
 | `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方と、同じ段落に一緒に出やすい語）を読む・書く |
 | `engine/src/charlm.rs` | 文字の言語モデル（4 文字までの並びの確率。一般の文章から作り、変換の最後に文全体を選び直すのに使う）を作る・読む |
+| `engine/src/zenz.rs` | zenz（かな漢字変換用に公開されている小さな GPT-2。読みと前の文章から、文の候補がどれだけ合うかに点をつける）を読んで計算する。Rust 版とブラウザ版だけ |
 | `engine/src/corpus.rs` | 基礎の記録と文字の言語モデルを作る元の文章（テキストか Wiki-40B の TFRecord）を読む |
 | `engine/src/embed.rs` | 語のベクトル（同じ段落によく一緒に出る語どうしを近くに置いた、語ごとの短いベクトル）を、基礎を作るときに計算する |
-| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し）と予測変換 |
+| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し（文字の言語モデル、そのあと zenz））と予測変換 |
 | `engine/src/reverse.rs` | 辞書を表記から引いて、文章を語・読み・品詞に分ける（形態素解析の代わり。ブラウザ版が自分の文章から学ぶときに使う） |
 | `engine/src/eval.rs` | 精度を測る |
 | `engine/src/romaji.rs` | ローマ字をひらがなに直す |
 | `engine/src/bin/` | `kotonami-try`（試し打ち）・`kotonami-demo`（見本）・`kotonami-eval`（精度を測る）・`kotonami-tune`（強さを合わせる）・`kotonami-base`（基礎の記録を作る）・`kotonami-lm`（文字の言語モデルを作る） |
 | `ime/`・`demo.py`・`evaluate.py`・`tune.py` | Python の試作（同じ中身。基礎の記録と文字の言語モデルは読むだけ） |
 | `scripts/fetch_data.sh` | 辞書を `data/` に取ってくる |
+| `scripts/get_zenz.sh` | zenz の重み（作者が Hugging Face で CC BY-SA 4.0 で配っているもの）を版を決めて `data/zenz/` に取ってくる |
 | `scripts/build_base.sh` | 一般の文章（Wiki-40B の日本語と、青空文庫の著作権の切れた作品と、Tatoeba・Common Voice の日本語の文）を取ってきて、基礎の記録 `data/base/base.tsv` と文字の言語モデル `data/base/charlm.bin` を作る |
 | `scripts/aozora.py` | 青空文庫のテキストから本文を取り出す（`build_base.sh` が使う） |
 | `scripts/prepare_tests.py` | AI に作ってもらった確かめの文を点検し、1 つにまとめて調べる用と測る用に分ける（下の「AI に作ってもらった文で確かめる」） |
@@ -30,13 +32,14 @@
 | `scripts/commonvoice.py` | Mozilla Common Voice の日本語の読み上げ用の文から、漢字を含む文を取り出す（`build_base.sh` が使う） |
 | `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
 | `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
-| `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録と文字の言語モデルの zip・ライセンスの表示） |
+| `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録と文字の言語モデルと zenz の zip・ライセンスの表示） |
 
 ## 動かし方（Rust 版）
 
 ```bash
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
 scripts/build_base.sh                 # 基礎の記録と文字の言語モデルを作る（なくても動く。約 1.4GB を取ってきて約 16 分・メモリ約 8GB。作ったら元の文章は消す）
+scripts/get_zenz.sh                   # zenz を data/zenz/ に取ってくる（なくても動く。約 180MB。xsmall をつけると約 45MB の小さいもの）
 cargo build --release
 ./target/release/kotonami-try --learn 自分の文章のフォルダ   # 試し打ち（下）
 ./target/release/kotonami-demo
@@ -50,6 +53,10 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 文字の言語モデル `data/base/charlm.bin` があれば、どの道具も、変換の最後に文全体を選び直すのに使う（`kotonami-eval`・`kotonami-tune` は `--no-lm`、
 `kotonami-try` は `--no-base` で使わない。`kotonami-eval --lm ファイル` で別のモデル。作るのは `scripts/build_base.sh`、
 または `kotonami-lm --out charlm.bin 文章 … --weight 3 日常の短い文.txt`。DESIGN.md の「文字の言語モデルで、文全体を選び直す」）。
+zenz `data/zenz/` があれば、`kotonami-try`・`kotonami-eval` は文全体の選び直しの最後に使う（文字の言語モデルで選んだ上位 5 つに、
+読みと前の文章から点をつけて選び直す。8 字より短い読みでは使わない。`--no-zenz` で使わない。`kotonami-eval --zenz 置き場所` で別のもの、
+`--zenz-threads 数` で計算に使うスレッドの数（既定は 4 まで）。`kotonami-tune` と、Python 版と同じ出力の `kotonami-demo` は使わない。1 文に 0.1〜0.3 秒ほど余計にかかる。
+Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」）。
 基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
 `kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る。条件 `E` は記録が空で文脈がある、
 はじめて使うとき。`--docs` でテストの文章を空の行で別の文書に分ける。`--whole` で句読点で分けずに 1 文ずつ変換して確かめる。`--alts` で「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。`--variants` で、正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も数えた「書き分けを許す」割合も出す。`--reverse` で、学ぶときと文脈を作るときに、
@@ -144,6 +151,7 @@ user.save("学習.json".as_ref())?;                                             
 
 ```bash
 scripts/fetch_data.sh && scripts/build_base.sh   # 辞書と基礎の記録（上と同じ。基礎の記録はなくても動く）
+scripts/get_zenz.sh xsmall data/zenz-web         # ブラウザ版に入れる小さい zenz（なくても動く）
 scripts/build_web.sh                             # web/dist/ に組み立てる（wasm32-unknown-unknown を rustup で足す）
 python3 -m http.server -d web/dist               # http://localhost:8000/ を開く（静的なファイルを置ける所なら、どこでも動く）
 ```
@@ -161,6 +169,9 @@ python3 -m http.server -d web/dist               # http://localhost:8000/ を開
   （メモリは 2026-12-18 に測ったもの。そのあと基礎の記録に芯の組の行と語のベクトルを、2026-12-25 に文字の言語モデル（広げて約 41MB）を足した）。
   1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った。文を打ち終えてから変換するときは、画面に出すまで 20〜50 ミリ秒）。
 - 文字の言語モデルは、基礎の記録を使う設定のときだけ使う（設定で基礎の記録を切ると、どちらも使わない）。
+- zenz（`data/zenz-web/` に置いた xsmall）は、別の zip 2 つ（約 36MB）にして、変換が使えるようになってから、うしろで読み込む
+  （読み終わるまでは zenz なしで変換する）。基礎の記録を使う設定で、設定の「zenz で文全体を選び直す」がオンのときだけ使う。
+  8 字以上の読みの変換が 0.2〜0.3 秒ほど遅くなる（Chromium で測った。スマホではもっとかかる）。
 - 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる。話題の行は捨てない）。
   精度はほぼ同じ（DESIGN.md）。
 
@@ -236,8 +247,9 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
 | Tatoeba の日本語の文（基礎の記録と文字の言語モデルの元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
 | Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録と文字の言語モデルの元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
+| zenz-v2.5-small・xsmall（作者 Keita Miwa さん。`scripts/get_zenz.sh` で Hugging Face から版を決めて取ってくる。リポジトリには入れない） | CC BY-SA 4.0。small は ku-nlp/gpt2-small-japanese-char（CC BY-SA 4.0）をもとにしたもの。学習に使われた文章は Wikipedia 日本語版（CC BY-SA 4.0）と llm-jp-corpus v3 の Common Crawl に由来する部分（ODC-BY と Common Crawl の利用規約）。kotonami は重みを変えずに使う。出典を `data/zenz/SOURCE.txt` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
-| ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録と文字の言語モデルを含む） | 上の辞書・基礎の記録のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
+| ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録と文字の言語モデルと zenz を含む） | 上の辞書・基礎の記録・zenz のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |
 
 このリポジトリ自体のライセンスはまだ決めていない（決めるまでは、ほかの人が使う・配ることは許していない状態）。
