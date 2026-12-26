@@ -91,7 +91,7 @@ if [ -s "$base/base.tsv" ] && [ -s "$zenz/model.safetensors" ]; then
     cat "$zenz/SOURCE.txt"
     echo
     echo "ブラウザ版（data/kotonami-zenz-*.zip）は、model.safetensors を 20MiB ずつに切ったもの（zenz.safetensors.0 から順につなぐと元に戻る）と、"
-    echo "config.json・vocab.json・merges.txt（zenz-config.json などと名前を変えただけ）。"
+    echo "config.json・vocab.json・merges.txt（zenz-config.json などと名前を変えただけ）。配布元の説明 README.md は licenses/zenz-README.md。"
   } > "$out/licenses/zenz-SOURCE.txt"
 fi
 
