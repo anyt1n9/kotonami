@@ -101,6 +101,10 @@ class Params:
     zenz_cands: int = 5
     zenz_min: int = 8
     zenz_ctx: int = 20
+    zenz_gen: int = 4
+    zenz_gen_take: int = 1
+    zenz_gen_change: float = 5.0
+    zenz_gen_user: float = 4.0
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True

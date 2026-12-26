@@ -14,7 +14,7 @@
 | `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・かなと漢字の書き分け・話題・自分の辞書）。保存・消す |
 | `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方と、同じ段落に一緒に出やすい語）を読む・書く |
 | `engine/src/charlm.rs` | 文字の言語モデル（4 文字までの並びの確率。一般の文章から作り、変換の最後に文全体を選び直すのに使う）を作る・読む |
-| `engine/src/zenz.rs` | zenz（かな漢字変換用に公開されている小さな GPT-2。読みと前の文章から、文の候補がどれだけ合うかに点をつける）を読んで計算する。Rust 版とブラウザ版だけ |
+| `engine/src/zenz.rs` | zenz（かな漢字変換用に公開されている小さな GPT-2。読みと前の文章から、文の候補がどれだけ合うかに点をつけ、読みから文を書く）を読んで計算する。Rust 版とブラウザ版だけ |
 | `engine/src/corpus.rs` | 基礎の記録と文字の言語モデルを作る元の文章（テキストか Wiki-40B の TFRecord）を読む |
 | `engine/src/embed.rs` | 語のベクトル（同じ段落によく一緒に出る語どうしを近くに置いた、語ごとの短いベクトル）を、基礎を作るときに計算する |
 | `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し（文字の言語モデル、そのあと zenz））と予測変換 |
@@ -53,10 +53,12 @@ cargo test --release                  # 文字の扱い・学習・合計の計�
 文字の言語モデル `data/base/charlm.bin` があれば、どの道具も、変換の最後に文全体を選び直すのに使う（`kotonami-eval`・`kotonami-tune` は `--no-lm`、
 `kotonami-try` は `--no-base` で使わない。`kotonami-eval --lm ファイル` で別のモデル。作るのは `scripts/build_base.sh`、
 または `kotonami-lm --out charlm.bin 文章 … --weight 3 日常の短い文.txt`。DESIGN.md の「文字の言語モデルで、文全体を選び直す」）。
-zenz `data/zenz/` があれば、`kotonami-try`・`kotonami-eval` は文全体の選び直しの最後に使う（文字の言語モデルで選んだ上位 5 つに、
-読みと前の文章から点をつけて選び直す。8 字より短い読みでは使わない。`--no-zenz` で使わない。`kotonami-eval --zenz 置き場所` で別のもの、
-`--zenz-threads 数` で計算に使うスレッドの数（既定は 4 まで）。`kotonami-tune` と、Python 版と同じ出力の `kotonami-demo` は使わない。1 文に 0.1〜0.3 秒ほど余計にかかる。
-Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」）。
+zenz `data/zenz/` があれば、`kotonami-try`・`kotonami-eval` は文全体の選び直しの最後に使う（文字の言語モデルで選んだ上位 5 つと、
+zenz に読みから書かせた文（区切り方が違ってもよい）に、読みと前の文章から点をつけて選び直す。8 字より短い読みでは使わない。
+`--no-zenz` で使わない。`--params '{"zenz_gen": 0}'` で文を書かせない。`kotonami-eval --zenz 置き場所` で別のもの、
+`--zenz-threads 数` で計算に使うスレッドの数（既定は 4 まで）。`kotonami-tune` と、Python 版と同じ出力の `kotonami-demo` は使わない。
+1 文に 0.5〜2 秒ほど余計にかかる（長い文ほどかかる）。Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」
+「zenz に文を書かせて、候補にない文も拾う」）。
 基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
 `kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る。条件 `E` は記録が空で文脈がある、
 はじめて使うとき。`--docs` でテストの文章を空の行で別の文書に分ける。`--whole` で句読点で分けずに 1 文ずつ変換して確かめる。`--alts` で「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。`--variants` で、正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も数えた「書き分けを許す」割合も出す。`--reverse` で、学ぶときと文脈を作るときに、
@@ -171,7 +173,7 @@ python3 -m http.server -d web/dist               # http://localhost:8000/ を開
 - 文字の言語モデルは、基礎の記録を使う設定のときだけ使う（設定で基礎の記録を切ると、どちらも使わない）。
 - zenz（`data/zenz-web/` に置いた xsmall）は、別の zip 2 つ（約 36MB）にして、変換が使えるようになってから、うしろで読み込む
   （読み終わるまでは zenz なしで変換する）。基礎の記録を使う設定で、設定の「zenz で文全体を選び直す」がオンのときだけ使う。
-  8 字以上の読みの変換が 0.2〜0.3 秒ほど遅くなる（Chromium で測った。スマホではもっとかかる）。
+  zenz に読みから文を書かせるので、8 字以上の読みの変換に 0.5〜1.2 秒ほどかかる（Node で、ほかの計算を動かしながら測った。スマホではもっとかかる）。
 - 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる。話題の行は捨てない）。
   精度はほぼ同じ（DESIGN.md）。
 

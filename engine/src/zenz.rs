@@ -39,6 +39,8 @@ pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     ranks: HashMap<(String, String), usize>,
     b2u: [char; 256],
+    /// 番号 → トークン（見える文字のまま）。特別なトークン（[UNK]・[PAD]・<s>・</s>）は空
+    inv: Vec<String>,
     eos: u32,
 }
 
@@ -73,7 +75,28 @@ impl Tokenizer {
             }
         }
         let eos = *vocab.get("</s>").context("語彙に </s> がありません")?;
-        Ok(Tokenizer { vocab, ranks, b2u: bytes_to_unicode(), eos })
+        let mut inv = vec![String::new(); vocab.values().map(|&i| i as usize + 1).max().unwrap_or(0)];
+        for (k, &i) in &vocab {
+            if !matches!(k.as_str(), "[UNK]" | "[PAD]" | "<s>" | "</s>") {
+                inv[i as usize] = k.clone();
+            }
+        }
+        Ok(Tokenizer { vocab, ranks, b2u: bytes_to_unicode(), inv, eos })
+    }
+
+    /// トークン列を文字列に戻す（特別なトークンは落とす。UTF-8 にならないバイトは U+FFFD になる）。
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut u2b: HashMap<char, u8> = HashMap::with_capacity(256);
+        for (b, &c) in self.b2u.iter().enumerate() {
+            u2b.insert(c, b as u8);
+        }
+        let mut bytes = Vec::new();
+        for &i in ids {
+            if let Some(t) = self.inv.get(i as usize) {
+                bytes.extend(t.chars().filter_map(|c| u2b.get(&c).copied()));
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// GPT-2 の前処理の区切り（' ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+'。英語の 's などの
@@ -152,33 +175,76 @@ impl Tokenizer {
 
 const NB: usize = 16;
 
-/// 16 列ずつ詰め直した重み（[列の塊][行][16]。端は 0 で埋める）。掛け算の内側が連続した読みになる。
-struct Packed {
-    m: usize,
-    n: usize,
-    data: Vec<f32>,
+/// 重みの 1 つ。f32 か bf16（上の 16 ビットだけの f32。配布元の重みはこの形で、f32 に戻すと値は同じ）。
+/// bf16 のまま持つと、メモリと、掛け算で読む量が半分になる（数トークンの計算はメモリを読む速さで決まる）。
+trait Wt: Copy + Default + Send + Sync {
+    fn f32(self) -> f32;
 }
 
-impl Packed {
-    fn new(w: &[f32], m: usize, n: usize) -> Packed {
+impl Wt for f32 {
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        self
+    }
+}
+
+impl Wt for u16 {
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        f32::from_bits((self as u32) << 16)
+    }
+}
+
+/// 16 列ずつ詰め直した重み（[列の塊][行][16]。端は 0 で埋める）。掛け算の内側が連続した読みになる。
+struct Pack<T> {
+    m: usize,
+    n: usize,
+    data: Vec<T>,
+}
+
+impl<T: Wt> Pack<T> {
+    /// w[i * n + j] の m × n の重みから（tr なら w[j * m + i]、つまり転置したもの）。
+    fn new(w: &[T], m: usize, n: usize, tr: bool) -> Pack<T> {
         let tiles = n.div_ceil(NB);
-        let mut data = vec![0.0; tiles * m * NB];
+        let mut data = vec![T::default(); tiles * m * NB];
         for tc in 0..tiles {
             for i in 0..m {
                 for k in 0..NB.min(n - tc * NB) {
-                    data[(tc * m + i) * NB + k] = w[i * n + tc * NB + k];
+                    let j = tc * NB + k;
+                    data[(tc * m + i) * NB + k] = if tr { w[j * m + i] } else { w[i * n + j] };
                 }
             }
         }
-        Packed { m, n, data }
+        Pack { m, n, data }
+    }
+}
+
+enum Packed {
+    F32(Pack<f32>),
+    Bf16(Pack<u16>),
+}
+
+impl Packed {
+    #[cfg(test)]
+    fn new(w: &[f32], m: usize, n: usize) -> Packed {
+        Packed::F32(Pack::new(w, m, n, false))
+    }
+
+    /// safetensors の重みから（型はファイルのまま）。
+    fn from_raw(raw: &Raw<'_>, m: usize, n: usize, tr: bool) -> Packed {
+        if raw.bf16 {
+            Packed::Bf16(Pack::new(&raw.to_bf16(), m, n, tr))
+        } else {
+            Packed::F32(Pack::new(&raw.to_f32(), m, n, tr))
+        }
     }
 }
 
 #[inline(always)]
-fn kernel<const R: usize, const FMA: bool>(x: &[f32], m: usize, r0: usize, wt: &[f32], acc: &mut [[f32; NB]; R]) {
+fn kernel<const R: usize, const FMA: bool, T: Wt>(x: &[f32], m: usize, r0: usize, wt: &[T], acc: &mut [[f32; NB]; R]) {
     let xs: [&[f32]; R] = std::array::from_fn(|r| &x[(r0 + r) * m..(r0 + r + 1) * m]);
     for (i, w) in wt.chunks_exact(NB).enumerate() {
-        let w: &[f32; NB] = w.try_into().unwrap();
+        let w: [f32; NB] = std::array::from_fn(|k| w[k].f32());
         for r in 0..R {
             let a = xs[r][i];
             for k in 0..NB {
@@ -190,7 +256,15 @@ fn kernel<const R: usize, const FMA: bool>(x: &[f32], m: usize, r0: usize, wt: &
 
 /// 列の塊 tc0..tc1 について y = b + x·w。
 #[inline(always)]
-fn tiles<const FMA: bool>(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y: &mut [f32], tc0: usize, tc1: usize) {
+fn tiles<const FMA: bool, T: Wt>(
+    x: &[f32],
+    t: usize,
+    w: &Pack<T>,
+    b: Option<&[f32]>,
+    y: &mut [f32],
+    tc0: usize,
+    tc1: usize,
+) {
     let (m, n) = (w.m, w.n);
     for tc in tc0..tc1 {
         let wt = &w.data[tc * m * NB..(tc + 1) * m * NB];
@@ -201,7 +275,7 @@ fn tiles<const FMA: bool>(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y:
             macro_rules! run {
                 ($R:expr) => {{
                     let mut acc = [[0.0f32; NB]; $R];
-                    kernel::<$R, FMA>(x, m, r0, wt, &mut acc);
+                    kernel::<$R, FMA, T>(x, m, r0, wt, &mut acc);
                     for (r, a) in acc.iter().enumerate() {
                         let yr = &mut y[(r0 + r) * n + c0..(r0 + r) * n + c0 + cw];
                         for k in 0..cw {
@@ -225,11 +299,19 @@ fn tiles<const FMA: bool>(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y:
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn tiles_avx2(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y: &mut [f32], tc0: usize, tc1: usize) {
-    tiles::<true>(x, t, w, b, y, tc0, tc1)
+unsafe fn tiles_avx2<T: Wt>(
+    x: &[f32],
+    t: usize,
+    w: &Pack<T>,
+    b: Option<&[f32]>,
+    y: &mut [f32],
+    tc0: usize,
+    tc1: usize,
+) {
+    tiles::<true, T>(x, t, w, b, y, tc0, tc1)
 }
 
-fn tiles_best(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y: &mut [f32], tc0: usize, tc1: usize) {
+fn tiles_best<T: Wt>(x: &[f32], t: usize, w: &Pack<T>, b: Option<&[f32]>, y: &mut [f32], tc0: usize, tc1: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
@@ -237,11 +319,18 @@ fn tiles_best(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y: &mut [f32],
             return unsafe { tiles_avx2(x, t, w, b, y, tc0, tc1) };
         }
     }
-    tiles::<false>(x, t, w, b, y, tc0, tc1)
+    tiles::<false, T>(x, t, w, b, y, tc0, tc1)
 }
 
 /// y[t×n] = b + x[t×m] · w[m×n]。大きいときは列の塊を threads 個に分けて並べる（ブラウザ版は 1 つ）。
 fn matmul(x: &[f32], t: usize, w: &Packed, b: Option<&[f32]>, y: &mut [f32], threads: usize) {
+    match w {
+        Packed::F32(p) => matmul_t(x, t, p, b, y, threads),
+        Packed::Bf16(p) => matmul_t(x, t, p, b, y, threads),
+    }
+}
+
+fn matmul_t<T: Wt>(x: &[f32], t: usize, w: &Pack<T>, b: Option<&[f32]>, y: &mut [f32], threads: usize) {
     debug_assert_eq!(x.len(), t * w.m);
     debug_assert_eq!(y.len(), t * w.n);
     let n_tiles = w.n.div_ceil(NB);
@@ -346,6 +435,11 @@ struct Raw<'a> {
 }
 
 impl Raw<'_> {
+    /// bf16 の重みの値（ビットのまま）。
+    fn to_bf16(&self) -> Vec<u16> {
+        self.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
     fn to_f32(&self) -> Vec<f32> {
         if self.bf16 {
             self.bytes
@@ -406,47 +500,41 @@ impl Gpt2 {
         if cfg["activation_function"].as_str().unwrap_or("gelu_new") != "gelu_new" {
             bail!("gelu_new 以外の活性化関数は読めません");
         }
-        let wte = t.remove("transformer.wte.weight").context("重みに wte がありません")?.to_f32();
-        let mut take = |k: &str, len: usize| -> Result<Vec<f32>> {
-            let v = t.remove(k).with_context(|| format!("重みに {k} がありません"))?.to_f32();
-            if v.len() != len {
+        let wte_raw = t.remove("transformer.wte.weight").context("重みに wte がありません")?;
+        let wte = wte_raw.to_f32();
+        let vocab = wte.len() / d;
+        // 出力の層は入力の埋め込みの転置
+        let head = Packed::from_raw(&wte_raw, d, vocab, true);
+        let mut get = |k: &str, len: usize| -> Result<Raw<'_>> {
+            let v = t.remove(k).with_context(|| format!("重みに {k} がありません"))?;
+            if v.bytes.len() != len * if v.bf16 { 2 } else { 4 } {
                 bail!("{k} の大きさが違います");
             }
             Ok(v)
         };
-        let vocab = wte.len() / d;
-        let mut wt = vec![0.0; wte.len()];
-        for v in 0..vocab {
-            for i in 0..d {
-                wt[i * vocab + v] = wte[v * d + i];
-            }
-        }
-        let head = Packed::new(&wt, d, vocab);
-        let wpe = take("transformer.wpe.weight", max_pos * d)?;
+        let wpe = get("transformer.wpe.weight", max_pos * d)?.to_f32();
         let mut layers = Vec::new();
         for l in 0..nl {
             let p = format!("transformer.h.{l}.");
-            let mut w = |name: &str, m: usize, n: usize| -> Result<Packed> {
-                Ok(Packed::new(&take(&format!("{p}{name}"), m * n)?, m, n))
-            };
-            let attn_w = w("attn.c_attn.weight", d, 3 * d)?;
-            let proj_w = w("attn.c_proj.weight", d, d)?;
-            let fc_w = w("mlp.c_fc.weight", d, 4 * d)?;
-            let fc2_w = w("mlp.c_proj.weight", 4 * d, d)?;
+            let mut g = |name: &str, len: usize| get(&format!("{p}{name}"), len);
+            let attn_w = Packed::from_raw(&g("attn.c_attn.weight", d * 3 * d)?, d, 3 * d, false);
+            let proj_w = Packed::from_raw(&g("attn.c_proj.weight", d * d)?, d, d, false);
+            let fc_w = Packed::from_raw(&g("mlp.c_fc.weight", d * 4 * d)?, d, 4 * d, false);
+            let fc2_w = Packed::from_raw(&g("mlp.c_proj.weight", 4 * d * d)?, 4 * d, d, false);
             layers.push(Layer {
-                ln1: (take(&format!("{p}ln_1.weight"), d)?, take(&format!("{p}ln_1.bias"), d)?),
+                ln1: (g("ln_1.weight", d)?.to_f32(), g("ln_1.bias", d)?.to_f32()),
                 attn_w,
-                attn_b: take(&format!("{p}attn.c_attn.bias"), 3 * d)?,
+                attn_b: g("attn.c_attn.bias", 3 * d)?.to_f32(),
                 proj_w,
-                proj_b: take(&format!("{p}attn.c_proj.bias"), d)?,
-                ln2: (take(&format!("{p}ln_2.weight"), d)?, take(&format!("{p}ln_2.bias"), d)?),
+                proj_b: g("attn.c_proj.bias", d)?.to_f32(),
+                ln2: (g("ln_2.weight", d)?.to_f32(), g("ln_2.bias", d)?.to_f32()),
                 fc_w,
-                fc_b: take(&format!("{p}mlp.c_fc.bias"), 4 * d)?,
+                fc_b: g("mlp.c_fc.bias", 4 * d)?.to_f32(),
                 fc2_w,
-                fc2_b: take(&format!("{p}mlp.c_proj.bias"), d)?,
+                fc2_b: g("mlp.c_proj.bias", d)?.to_f32(),
             });
         }
-        let lnf = (take("transformer.ln_f.weight", d)?, take("transformer.ln_f.bias", d)?);
+        let lnf = (get("transformer.ln_f.weight", d)?.to_f32(), get("transformer.ln_f.bias", d)?.to_f32());
         let threads = if cfg!(target_arch = "wasm32") {
             1
         } else {
@@ -459,24 +547,25 @@ impl Gpt2 {
         Kv { k: vec![Vec::new(); self.layers.len()], v: vec![Vec::new(); self.layers.len()], len: 0 }
     }
 
-    /// 木の形の前向き計算。トークン r は past のすべてと、新しいトークンのうち vis[r]（自分と先祖）を見る。
-    /// 位置は past.len + depth[r]。past に新しいキーと値を足し、rows で選んだトークンの次のトークンの
+    /// 木の形の前向き計算。トークン r は past の前の shared 個と、shared から数えて vis[r] 番目（past の残りと
+    /// 新しいトークンのうちの、自分と先祖。新しいトークン r は past.len − shared + r 番目）を見る。
+    /// 位置は shared + depth[r]。past に新しいキーと値を足し、rows で選んだトークンの次のトークンの
     /// 対数確率（行 × 語彙）を返す。
     fn forward(
         &self,
         ids: &[u32],
         depth: &[usize],
         vis: &[Vec<usize>],
+        shared: usize,
         past: &mut Kv,
         rows: &[usize],
     ) -> Vec<Vec<f32>> {
         let d = self.d;
         let t = ids.len();
-        let p0 = past.len;
         let mut h = vec![0.0f32; t * d];
         for (r, &id) in ids.iter().enumerate() {
             let e = &self.wte[id as usize * d..(id as usize + 1) * d];
-            let pos = (p0 + depth[r]).min(self.max_pos - 1);
+            let pos = (shared + depth[r]).min(self.max_pos - 1);
             let pe = &self.wpe[pos * d..(pos + 1) * d];
             for i in 0..d {
                 h[r * d + i] = e[i] + pe[i];
@@ -503,8 +592,8 @@ impl Gpt2 {
             }
             for r in 0..t {
                 idx.clear();
-                idx.extend(0..p0);
-                idx.extend(vis[r].iter().map(|j| p0 + j));
+                idx.extend(0..shared);
+                idx.extend(vis[r].iter().map(|j| shared + j));
                 sc.resize(idx.len(), 0.0);
                 for hh in 0..nh {
                     let q = &qkv[r * 3 * d + hh * dh..r * 3 * d + (hh + 1) * dh];
@@ -572,7 +661,7 @@ impl Gpt2 {
         let pre = &seqs[0][..n];
         let depth: Vec<usize> = (0..n).collect();
         let vis: Vec<Vec<usize>> = (0..n).map(|r| (0..=r).collect()).collect();
-        let first = self.forward(pre, &depth, &vis, &mut kv, &[n - 1]).pop().unwrap_or_default();
+        let first = self.forward(pre, &depth, &vis, 0, &mut kv, &[n - 1]).pop().unwrap_or_default();
         // 候補の残り（最後の </s> は入力にしない）を木にまとめる
         let mut ids: Vec<u32> = Vec::new();
         let mut depth: Vec<usize> = Vec::new();
@@ -607,7 +696,7 @@ impl Gpt2 {
             })
             .collect();
         let rows: Vec<usize> = (0..ids.len()).collect();
-        let lps = if ids.is_empty() { Vec::new() } else { self.forward(&ids, &depth, &vis, &mut kv, &rows) };
+        let lps = if ids.is_empty() { Vec::new() } else { self.forward(&ids, &depth, &vis, n, &mut kv, &rows) };
         seqs.iter()
             .zip(&paths)
             .map(|(s, path)| {
@@ -619,6 +708,96 @@ impl Gpt2 {
             })
             .collect()
     }
+
+    /// prompt に続けてビーム探索で書く（HF の generate の num_beams・length_penalty 0・early_stopping と同じ
+    /// 決まり）。毎回、ビームごとの次のトークンの上位から、全体で上位 2 × beams 個を値（log P の和）の高い順に見て、
+    /// </s> は上位 beams 位以内なら書き終わりに入れ、ほかは beams 個まで次のビームにする。書き終わりが beams 個に
+    /// なるか、max_new トークン書いたら止める。上位 need 個だけ要るなら、書き終わったものの need 番目の値が、
+    /// 書きかけのどのビームの値以上になったところでも止める（log P は書き足すほど下がるので、上位 need 個は
+    /// 最後まで書いたときと同じ）。返すのは、書き終わったもの（トークン列（</s> は含まない）,
+    /// log P（</s> まで））の値の高い順。前の prompt は 1 回だけ計算し、ビームのトークンは先祖だけを見る。
+    fn beam(&self, prompt: &[u32], beams: usize, need: usize, max_new: usize, eos: u32) -> Vec<(Vec<u32>, f64)> {
+        let n = prompt.len();
+        if n == 0 || beams == 0 {
+            return Vec::new();
+        }
+        let mut kv = self.empty_kv();
+        let depth: Vec<usize> = (0..n).collect();
+        let vis: Vec<Vec<usize>> = (0..n).map(|r| (0..=r).collect()).collect();
+        let first = self.forward(prompt, &depth, &vis, 0, &mut kv, &[n - 1]).pop().unwrap_or_default();
+        // 書きかけのビーム：(トークン列, kv の中の位置（n から数える）, 値)
+        let mut live: Vec<(Vec<u32>, Vec<usize>, f64)> = vec![(Vec::new(), Vec::new(), 0.0)];
+        let mut rows: Vec<Vec<f32>> = vec![first];
+        let mut done: Vec<(Vec<u32>, f64)> = Vec::new();
+        let k = 2 * beams;
+        for _ in 0..max_new {
+            // (値, ビーム, トークン)
+            let mut cand: Vec<(f64, usize, u32)> = Vec::new();
+            for (b, ((_, _, v), row)) in live.iter().zip(&rows).enumerate() {
+                for (lp, t) in top_k(row, k) {
+                    cand.push((v + lp as f64, b, t));
+                }
+            }
+            // 値の高い順（同じ値ならビームの順、トークンの順）
+            cand.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then((a.1, a.2).cmp(&(b.1, b.2)))
+            });
+            let mut next: Vec<(Vec<u32>, Vec<usize>, f64)> = Vec::new();
+            for (rank, &(v, b, t)) in cand.iter().take(k).enumerate() {
+                if t == eos {
+                    if rank < beams {
+                        done.push((live[b].0.clone(), v));
+                    }
+                } else if next.len() < beams {
+                    let mut toks = live[b].0.clone();
+                    toks.push(t);
+                    next.push((toks, live[b].1.clone(), v));
+                }
+            }
+            if done.len() >= beams || next.is_empty() {
+                break;
+            }
+            if need > 0 && done.len() >= need {
+                done.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let best_live = next.iter().map(|x| x.2).fold(f64::NEG_INFINITY, f64::max);
+                if done[need - 1].1 >= best_live {
+                    break;
+                }
+            }
+            // 新しいトークンを木にして 1 回で計算する
+            let base = kv.len - n;
+            let ids: Vec<u32> = next.iter().map(|x| *x.0.last().unwrap_or(&eos)).collect();
+            let depth: Vec<usize> = next.iter().map(|x| x.0.len() - 1).collect();
+            let vis: Vec<Vec<usize>> = next
+                .iter_mut()
+                .enumerate()
+                .map(|(r, x)| {
+                    x.1.push(base + r);
+                    x.1.clone()
+                })
+                .collect();
+            let rs: Vec<usize> = (0..ids.len()).collect();
+            rows = self.forward(&ids, &depth, &vis, n, &mut kv, &rs);
+            live = next;
+        }
+        // 値の高い順（同じ値なら先に書き終わったほう）
+        done.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        done.truncate(if need > 0 { need.min(beams) } else { beams });
+        done
+    }
+}
+
+/// 対数確率の上位 k 個（値, トークン）。値の高い順（同じならトークンの番号の小さい順）。
+fn top_k(row: &[f32], k: usize) -> Vec<(f32, u32)> {
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    for (i, &x) in row.iter().enumerate() {
+        if top.len() < k || x > top[top.len() - 1].0 {
+            let at = top.iter().position(|&(y, _)| x > y).unwrap_or(top.len());
+            top.insert(at, (x, i as u32));
+            top.truncate(k);
+        }
+    }
+    top
 }
 
 // ---------------- zenz ----------------
@@ -708,6 +887,21 @@ impl Zenz {
         let n = n.max(1).min(seqs.iter().map(|s| s.len() - 1).min().unwrap_or(1));
         self.model.score_seqs(&seqs, n)
     }
+
+    /// zenz に読みから文を書かせる（ビーム探索で beams 個のビーム。値の高い順に need 個まで（0 なら beams 個）。
+    /// 同じ文は 1 つにする）。長さは読みの字数 + 8 トークンまで。
+    pub fn generate(&self, reading: &str, left: &str, beams: usize, need: usize) -> Vec<String> {
+        let pid = self.tok.encode(&self.prompt(reading, left));
+        let max_new = reading.chars().count() + 8;
+        let mut out: Vec<String> = Vec::new();
+        for (ids, _) in self.model.beam(&pid, beams, need, max_new, self.tok.eos) {
+            let t = self.tok.decode(&ids);
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
 }
 
 pub fn parse_format(s: &str) -> Result<Format> {
@@ -789,7 +983,7 @@ mod tests {
         let depth: Vec<usize> = (0..s.len() - 1).collect();
         let vis: Vec<Vec<usize>> = (0..s.len() - 1).map(|r| (0..=r).collect()).collect();
         let rows: Vec<usize> = (0..s.len() - 1).collect();
-        let lp = m.forward(&s[..s.len() - 1], &depth, &vis, &mut kv, &rows);
+        let lp = m.forward(&s[..s.len() - 1], &depth, &vis, 0, &mut kv, &rows);
         (n..s.len()).map(|j| lp[j - 1][s[j] as usize] as f64).sum()
     }
 
@@ -802,6 +996,89 @@ mod tests {
         for (s, v) in seqs.iter().zip(&t) {
             let p = plain(&m, s, 3);
             assert!((p - v).abs() < 1e-4, "{p} {v}");
+        }
+    }
+
+    #[test]
+    fn beam_scores_match_plain() {
+        let m = tiny();
+        let prompt = [1u32, 4, 7];
+        // 乱数のモデルなので、どのトークンを </s> にしても確かめる（書き終わるものが出る組で、中身も確かめる）
+        let mut finished = 0;
+        for eos in 0..12u32 {
+            let out = m.beam(&prompt, 3, 0, 20, eos);
+            assert!(out.len() <= 3);
+            assert!(out.windows(2).all(|w| w[0].1 >= w[1].1));
+            for (toks, v) in &out {
+                assert!(!toks.contains(&eos));
+                let mut s = prompt.to_vec();
+                s.extend(toks);
+                s.push(eos);
+                let p = plain(&m, &s, prompt.len());
+                assert!((p - v).abs() < 1e-4, "{p} {v}");
+                finished += !toks.is_empty() as usize;
+            }
+            // 上位 1 つ・2 つだけ要るときに早く止めても、上位は同じ
+            for need in [1, 2] {
+                let early = m.beam(&prompt, 3, need, 20, eos);
+                assert_eq!(early.len(), out.len().min(need));
+                for (e, o) in early.iter().zip(&out) {
+                    assert_eq!(e.0, o.0);
+                }
+            }
+            // ビーム 1 つなら、毎回いちばん確率の高いトークン（</s> が出たら終わり）
+            if let Some((toks, _)) = m.beam(&prompt, 1, 0, 20, eos).first() {
+                let mut s = prompt.to_vec();
+                for &t in toks.iter().chain([&eos]) {
+                    let mut kv = m.empty_kv();
+                    let depth: Vec<usize> = (0..s.len()).collect();
+                    let vis: Vec<Vec<usize>> = (0..s.len()).map(|r| (0..=r).collect()).collect();
+                    let lp = m.forward(&s, &depth, &vis, 0, &mut kv, &[s.len() - 1]).pop().unwrap();
+                    assert_eq!(top_k(&lp, 1)[0].1, t);
+                    s.push(t);
+                }
+            }
+        }
+        assert!(finished > 0);
+    }
+
+    #[test]
+    fn decode_inverts_encode() {
+        // 256 バイトすべてのトークンと、「あ」の 3 バイトをまとめたトークン
+        let b2u = bytes_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        for (k, name) in ["[UNK]", "[PAD]", "<s>", "</s>"].iter().enumerate() {
+            vocab.insert(name.to_string(), k.into());
+        }
+        for (b, c) in b2u.iter().enumerate() {
+            vocab.insert(c.to_string(), (4 + b).into());
+        }
+        let a: Vec<String> = "あ".bytes().map(|b| b2u[b as usize].to_string()).collect();
+        vocab.insert(format!("{}{}", a[0], a[1]), 260.into());
+        vocab.insert(a.concat(), 261.into());
+        let merges = format!("#version: 0.2\n{} {}\n{}{} {}\n", a[0], a[1], a[0], a[1], a[2]);
+        let tk = Tokenizer::parse(&serde_json::Value::Object(vocab).to_string(), &merges).unwrap();
+        let ids = tk.encode("あい、漢字");
+        assert_eq!(ids[0], 261);
+        assert_eq!(tk.decode(&ids), "あい、漢字");
+        // 特別なトークンは落とす
+        let mut with_eos = ids.clone();
+        with_eos.push(tk.eos);
+        assert_eq!(tk.decode(&with_eos), "あい、漢字");
+    }
+
+    #[test]
+    fn bf16_matches_f32() {
+        // bf16 のまま持った重みの掛け算は、f32 に広げた重みの掛け算とビットまで同じ
+        let (t, mm, n) = (5, 21, 35);
+        let x: Vec<f32> = (0..t * mm).map(|i| (i as f32 * 0.37).sin()).collect();
+        let wb: Vec<u16> = (0..mm * n).map(|i| ((i as f32 * 0.11).cos().to_bits() >> 16) as u16).collect();
+        let wf: Vec<f32> = wb.iter().map(|&v| v.f32()).collect();
+        for (tr, th) in [(false, 1), (true, 3)] {
+            let (mut y1, mut y2) = (vec![0.0; t * n], vec![0.0; t * n]);
+            matmul(&x, t, &Packed::F32(Pack::new(&wf, mm, n, tr)), None, &mut y1, th);
+            matmul(&x, t, &Packed::Bf16(Pack::new(&wb, mm, n, tr)), None, &mut y2, th);
+            assert!(y1.iter().zip(&y2).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
 

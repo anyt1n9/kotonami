@@ -176,6 +176,14 @@ pub struct Params {
     pub zenz_min: usize,
     /// zenz：左の文脈として渡す字数
     pub zenz_ctx: usize,
+    /// zenz に読みから文を書かせるビームの数（区切り方の誤りなど、候補にない文を拾う）。0 なら書かせない
+    pub zenz_gen: usize,
+    /// zenz：書かせた文のうち、候補に足す数（値の高い順）
+    pub zenz_gen_take: usize,
+    /// zenz：書かせた文の値（文字の言語モデルの差）から、いちばんの候補と違うところ 1 つごとに引く分
+    pub zenz_gen_change: f64,
+    /// zenz：いちばんの候補の、あなたの記録にある書き方の区切りを、書かせた文が変えるなら、1 つごとにさらに引く分
+    pub zenz_gen_user: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -235,6 +243,10 @@ impl Default for Params {
             zenz_cands: 5,
             zenz_min: 8,
             zenz_ctx: 20,
+            zenz_gen: 4,
+            zenz_gen_take: 1,
+            zenz_gen_change: 5.0,
+            zenz_gen_user: 4.0,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -1180,6 +1192,63 @@ fn put_first(segs: &mut [Segment], picks: &[usize]) {
     }
 }
 
+/// 区切り 1 つ：読みの（始めの字, 終わりの字, 左 ID）。
+type Span = (usize, usize, u16);
+
+/// 書かせた文を当てはめる道の 1 歩：(コスト, 右 ID, 前の場所, 左 ID, 表記)。
+type Step = (f64, u16, usize, u16, String);
+
+/// zenz で選んだもの：組み合わせの番号か、書かせた文に当てはめて作り直した区切り。
+enum Pick {
+    Hyp(usize),
+    Gen(Vec<Segment>),
+}
+
+/// 変換している読みのこと（choose_zenz に渡す）。
+struct Sent<'s> {
+    reading: &'s str,
+    chars: &'s [usize],
+    prev: &'s str,
+    bos: bool,
+    eos: bool,
+    n_keep: usize,
+}
+
+/// 2 つの文の違うところの数：字の最長共通部分列で合わせ、合わない字の続き（どちらかの側だけでも）を 1 つと数える。
+fn n_changes(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    let w = m + 1;
+    // l[i * w + j] = a[i..] と b[j..] の最長共通部分列の長さ
+    let mut l = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            l[i * w + j] =
+                if a[i] == b[j] { l[(i + 1) * w + j + 1] + 1 } else { l[(i + 1) * w + j].max(l[i * w + j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut k, mut open) = (0, 0, 0, false);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] && l[i * w + j] == l[(i + 1) * w + j + 1] + 1 {
+            i += 1;
+            j += 1;
+            open = false;
+            continue;
+        }
+        if !open {
+            k += 1;
+            open = true;
+        }
+        if j >= m || (i < n && l[(i + 1) * w + j] >= l[i * w + j + 1]) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    k
+}
+
 impl<'a> Converter<'a> {
     pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
         Converter { sys, user, base: None, lm: None, zenz: None, params }
@@ -1222,25 +1291,68 @@ impl<'a> Converter<'a> {
     pub fn convert(&self, reading: &str, ctx: Option<&Context>, n_candidates: usize, prev: &str) -> Vec<Segment> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
-        let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
         let at_bos = prev == BOS;
         let (prev, start) = split_prev(prev);
         let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
         let lm = self.active_lm();
         // 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
         let n_keep = if lm.is_some() { n_candidates.max(self.params.lm_cands) } else { n_candidates };
-        let mut segs = Vec::with_capacity(path.len());
-        // 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
-        // 話題の手がかりにする（その区切り自身の語は入れない。1 回目の答えを自分で強めないように）
-        // 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
-        let passes = if (sc.ctx.is_some() || sc.uses_next()) && path.len() >= 2 { 2 } else { 1 };
+        let spans: Vec<Span> = path.iter().map(|&nd| (nodes[nd].start, nodes[nd].end, nodes[nd].lid)).collect();
+        let mut segs = self.build(&mut sc, reading, &chars, &spans, None, prev, n_keep).unwrap_or_default();
+        if let Some(lm) = lm {
+            let eos = reading.ends_with(['。', '！', '？', '!', '?']);
+            let hyps = self.choose_sentence(lm, sc.user, &segs, at_bos, eos);
+            let p = &self.params;
+            let mut pick = Pick::Hyp(0);
+            if let Some(z) = self.active_zenz() {
+                if (hyps.len() >= 2 || (p.zenz_gen > 0 && !hyps.is_empty())) && reading.chars().count() >= p.zenz_min {
+                    let sent = Sent { reading, chars: &chars, prev, bos: at_bos, eos, n_keep };
+                    pick = self.choose_zenz(z, &mut sc, lm, ctx, &sent, &segs, &hyps);
+                }
+            }
+            match pick {
+                Pick::Hyp(i) => {
+                    if let Some((_, picks)) = hyps.get(i) {
+                        put_first(&mut segs, picks);
+                    }
+                }
+                Pick::Gen(g) => segs = g,
+            }
+            for s in &mut segs {
+                s.candidates.truncate(n_candidates);
+            }
+        }
+        segs
+    }
+
+    /// 区切り方 spans で、区切りごとの候補を並べる。文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの
+    /// 区切りの語（熱帯魚を かんしょう する の 熱帯魚）も話題の手がかりにする（その区切り自身の語は入れない。
+    /// 1 回目の答えを自分で強めないように）。次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）。
+    /// force があれば、区切りごとにその表記を 1 位にする（候補になければ None）。
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &self,
+        sc: &mut Scorer<'_>,
+        reading: &str,
+        chars: &[usize],
+        spans: &[Span],
+        force: Option<&[String]>,
+        prev: &str,
+        n_keep: usize,
+    ) -> Option<Vec<Segment>> {
+        let slice = |s: usize, e: usize| &reading[chars[s]..chars[e]];
+        sc.set_local(Vec::new());
+        sc.next = None;
+        sc.next2 = None;
+        let mut segs = Vec::with_capacity(spans.len());
+        let passes = if (sc.ctx.is_some() || sc.uses_next()) && spans.len() >= 2 { 2 } else { 1 };
         let mut keys: Vec<Option<String>> = Vec::new();
         let mut first: Vec<(String, String, Cls)> = Vec::new();
         for pass in 0..passes {
             segs.clear();
             // 直前の語と、その前の語（はじめは無い）
             let (mut prev_rid, mut prev_surface, mut prev2) = (0u16, prev.to_string(), String::new());
-            for (k, &nd) in path.iter().enumerate() {
+            for (k, &(st, en, _)) in spans.iter().enumerate() {
                 if pass == 1 && sc.uses_next() {
                     sc.next = first.get(k + 1).cloned();
                     sc.next2 = first.get(k + 2).map(|x| (x.0.clone(), x.1.clone()));
@@ -1255,9 +1367,14 @@ impl<'a> Converter<'a> {
                     }
                     sc.set_local(local);
                 }
-                let next_lid = if k + 1 < path.len() { nodes[path[k + 1]].lid } else { 0 };
-                let r = slice(nodes[nd].start, nodes[nd].end);
-                let cands = self.candidates(&mut sc, r, prev_rid, &prev_surface, &prev2, next_lid);
+                let next_lid = spans.get(k + 1).map(|x| x.2).unwrap_or(0);
+                let r = slice(st, en);
+                let mut cands = self.candidates(sc, r, prev_rid, &prev_surface, &prev2, next_lid);
+                if let Some(f) = force {
+                    let i = cands.iter().position(|c| c.surface == f[k])?;
+                    let c = cands.remove(i);
+                    cands.insert(0, c);
+                }
                 prev_rid = cands[0].rid;
                 prev2 = std::mem::replace(&mut prev_surface, cands[0].surface.clone());
                 segs.push(Segment {
@@ -1281,54 +1398,167 @@ impl<'a> Converter<'a> {
                     .collect();
             }
         }
-        if let Some(lm) = lm {
-            let eos = reading.ends_with(['。', '！', '？', '!', '?']);
-            let hyps = self.choose_sentence(lm, sc.user, &segs, at_bos, eos);
-            let pick = match self.active_zenz() {
-                Some(z) if hyps.len() >= 2 && reading.chars().count() >= self.params.zenz_min => {
-                    self.choose_zenz(z, ctx, reading, &segs, &hyps)
-                }
-                _ => 0,
-            };
-            if let Some((_, picks)) = hyps.get(pick) {
-                put_first(&mut segs, picks);
-            }
-            for s in &mut segs {
-                s.candidates.truncate(n_candidates);
-            }
-        }
-        segs
+        Some(segs)
     }
 
-    /// zenz で選ぶ：文全体の選び直しで残った組み合わせの上位 zenz_cands 個に、zenz の
-    /// log P(文 | 読み, 左の文脈) × zenz_w を足し、いちばん高いもの（同じなら値の高いほう）の番号を返す。
-    /// 文脈がなければ（ctx が None）、左の文脈なしで聞く。
+    /// zenz で選ぶ：文全体の選び直しで残った組み合わせの上位 zenz_cands 個と、zenz に読みから書かせた文
+    /// （zenz_gen 個のビームの上位 zenz_gen_take 個。読みの区切りと候補に当てはまるものだけ）に、zenz の
+    /// log P(文 | 読み, 左の文脈) × zenz_w を足し、いちばん高いもの（同じなら先のもの）を選ぶ。
+    /// 書かせた文の値は、いちばんの組み合わせの値に、文字の言語モデルの差（lm_w × ln P の差）を足し、
+    /// 違うところ（n_changes）1 つごとに zenz_gen_change を引き、いちばんの組み合わせの、あなたの記録にある
+    /// 書き方の区切りを変えるなら 1 つごとに zenz_gen_user を引いたもの（書かせた文が組み合わせの下のほうに
+    /// あれば、その組み合わせの値を使う）。文脈がなければ（ctx が None）、左の文脈なしで聞く。
+    #[allow(clippy::too_many_arguments)]
     fn choose_zenz(
         &self,
         z: &Zenz,
+        sc: &mut Scorer<'_>,
+        lm: &CharLm,
         ctx: Option<&Context>,
-        reading: &str,
+        sent: &Sent<'_>,
         segs: &[Segment],
         hyps: &[(f64, Vec<usize>)],
-    ) -> usize {
+    ) -> Pick {
         let p = &self.params;
-        let top = &hyps[..hyps.len().min(p.zenz_cands)];
-        let texts: Vec<String> = top
-            .iter()
-            .map(|(_, picks)| segs.iter().zip(picks).map(|(s, &j)| s.candidates[j].surface.as_str()).collect())
-            .collect();
+        let text_of = |picks: &[usize]| -> String {
+            segs.iter().zip(picks).map(|(s, &j)| s.candidates[j].surface.as_str()).collect()
+        };
+        let all: Vec<String> = hyps.iter().map(|(_, picks)| text_of(picks)).collect();
+        let nk = hyps.len().min(p.zenz_cands);
+        // (値, 組み合わせの番号（書かせた文なら None）, 文)
+        let mut opts: Vec<(f64, Option<usize>, String)> =
+            (0..nk).map(|i| (hyps[i].0, Some(i), all[i].clone())).collect();
         let left = ctx.map(|c| last_chars(&c.text, p.zenz_ctx)).unwrap_or("");
-        let zs = z.score(reading, left, &texts);
+        let mut gens: Vec<Vec<Segment>> = Vec::new();
+        if p.zenz_gen > 0 && p.zenz_gen_take > 0 {
+            let hist = if sent.bos { vec![charlm::BOS] } else { Vec::new() };
+            let lp = |t: &str| {
+                let (h, v) = lm.extend(&hist, t);
+                if sent.eos {
+                    v + lm.logp(&h, charlm::EOS)
+                } else {
+                    v
+                }
+            };
+            let lp0 = lp(&all[0]);
+            // いちばんの組み合わせで、あなたの記録にある書き方の区切り（始めの字, 終わりの字, 表記）
+            let mut known: Vec<(usize, usize, &str)> = Vec::new();
+            if let Some(u) = sc.user {
+                let mut at = 0;
+                for (sg, &j) in segs.iter().zip(&hyps[0].1) {
+                    let n = sg.reading.chars().count();
+                    let sf = sg.candidates[j].surface.as_str();
+                    if u.surfaces(&sg.reading).contains_key(sf) {
+                        known.push((at, at + n, sf));
+                    }
+                    at += n;
+                }
+            }
+            for t in z.generate(sent.reading, left, p.zenz_gen, p.zenz_gen_take) {
+                if opts.iter().any(|o| o.2 == t) {
+                    continue;
+                }
+                if let Some(i) = all.iter().position(|a| *a == t) {
+                    opts.push((hyps[i].0, Some(i), t));
+                    continue;
+                }
+                let Some((spans, surfs)) = self.align(sc, sent.reading, sent.chars, &t) else { continue };
+                let Some(g) = self.build(sc, sent.reading, sent.chars, &spans, Some(&surfs), sent.prev, sent.n_keep)
+                else {
+                    continue;
+                };
+                let lost = known
+                    .iter()
+                    .filter(|&&(a, b, sf)| !spans.iter().zip(&surfs).any(|(x, y)| x.0 == a && x.1 == b && y == sf))
+                    .count();
+                let v = hyps[0].0 + p.lm_w * LN_10 * (lp(&t) - lp0)
+                    - p.zenz_gen_change * n_changes(&all[0], &t) as f64
+                    - p.zenz_gen_user * lost as f64;
+                opts.push((v, None, t));
+                gens.push(g);
+            }
+        }
+        let texts: Vec<String> = opts.iter().map(|o| o.2.clone()).collect();
+        let zs = z.score(sent.reading, left, &texts);
         let mut best = 0;
         let mut bv = f64::NEG_INFINITY;
-        for (i, ((v, _), zv)) in top.iter().zip(&zs).enumerate() {
-            let x = v + p.zenz_w * zv;
+        for (i, (o, zv)) in opts.iter().zip(&zs).enumerate() {
+            let x = o.0 + p.zenz_w * zv;
             if x > bv {
                 bv = x;
                 best = i;
             }
         }
-        best
+        match opts[best].1 {
+            Some(i) => Pick::Hyp(i),
+            None => {
+                let k = opts[..best].iter().filter(|o| o.1.is_none()).count();
+                Pick::Gen(gens.swap_remove(k))
+            }
+        }
+    }
+
+    /// zenz が書いた文 text を、読みの区切り方と、区切りごとの候補（辞書の語・ひらがな・カタカナ）に当てはめる。
+    /// 当てはまる区切り方のうち、辞書のコストとつながりのコストの和（ビタビ法。かなのままの書き方は 10000）が
+    /// いちばん小さいものの区切りと表記を返す。当てはまらなければ None（読みと合わない文）。
+    fn align(
+        &self,
+        sc: &mut Scorer<'_>,
+        reading: &str,
+        chars: &[usize],
+        text: &str,
+    ) -> Option<(Vec<Span>, Vec<String>)> {
+        let n = chars.len() - 1;
+        let tb: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
+        let m = tb.len() - 1;
+        let at = |i: usize, j: usize| i * (m + 1) + j;
+        // 読みの i 字目・文の j 字目まで来たいちばん小さい道
+        let mut best: Vec<Option<Step>> = vec![None; (n + 1) * (m + 1)];
+        best[0] = Some((0.0, 0, usize::MAX, 0, String::new()));
+        let nid = self.sys.noun_id;
+        for i in 0..n {
+            let js: Vec<usize> = (0..=m).filter(|&j| best[at(i, j)].is_some()).collect();
+            if js.is_empty() {
+                continue;
+            }
+            for k in i + 1..=n.min(i + self.sys.max_key_len) {
+                let r = &reading[chars[i]..chars[k]];
+                let ents = sc.all_entries(r);
+                let kata = to_kata(r);
+                let mut ways: Vec<(&str, u16, u16, f64)> =
+                    ents.iter().map(|e| (e.surface.as_ref(), e.lid, e.rid, e.cost)).collect();
+                ways.push((r, nid, nid, 10000.0));
+                ways.push((&kata, nid, nid, 10000.0));
+                for &j in &js {
+                    let (c0, rid0) = best[at(i, j)].as_ref().map(|x| (x.0, x.1))?;
+                    let rest = &text[tb[j]..];
+                    for &(sf, lid, rid, cost) in &ways {
+                        if sf.is_empty() || !rest.starts_with(sf) {
+                            continue;
+                        }
+                        let Ok(jj) = tb.binary_search(&(tb[j] + sf.len())) else { continue };
+                        let v = c0 + cost + self.sys.conn(rid0, lid) as f64;
+                        let slot = &mut best[at(k, jj)];
+                        if slot.as_ref().is_none_or(|x| v < x.0) {
+                            *slot = Some((v, rid, at(i, j), lid, sf.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        let mut surfs = Vec::new();
+        let mut cur = at(n, m);
+        best[cur].as_ref()?;
+        while cur != 0 {
+            let (_, _, back, lid, sf) = best[cur].clone()?;
+            spans.push((back / (m + 1), cur / (m + 1), lid));
+            surfs.push(sf);
+            cur = back;
+        }
+        spans.reverse();
+        surfs.reverse();
+        Some((spans, surfs))
     }
 
     /// 文全体の選び直し：区切りごとの上位の候補の組み合わせを、文字の言語モデルで文全体を見て値をつけ、
@@ -1839,5 +2069,61 @@ mod tests {
         assert_eq!(py_sum([0.1; 10]), 1.0);
         assert_eq!(py_sum([1e16, 1.0, -1e16]), 1.0);
         assert_eq!(py_sum([]), 0.0);
+    }
+
+    #[test]
+    fn change_count() {
+        use super::n_changes;
+        assert_eq!(n_changes("写真を撮った", "写真を撮った"), 0);
+        assert_eq!(n_changes("写真を撮った", "写真を取った"), 1);
+        // 文の頭と終わりの 2 か所
+        assert_eq!(n_changes("今日は雨です", "京は雨でした"), 2);
+        // 片方だけにある字も 1 か所
+        assert_eq!(n_changes("赤い花", "赤い花火"), 1);
+        assert_eq!(n_changes("", "あ"), 1);
+    }
+
+    /// 小さな辞書：品詞 0〜4 と語。つながりのコストはすべて 0。
+    fn small_dict() -> SystemDictionary {
+        let id_def = "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\n2 助詞,格助詞,一般,*,*,*,を\n\
+                      3 動詞,自立,*,*,五段・ラ行,連用タ接続,撮る\n4 助動詞,*,*,*,特殊・タ,基本形,た\n";
+        let words = [
+            "しゃしん\t1\t1\t3000\t写真",
+            "を\t2\t2\t1000\tを",
+            "とっ\t3\t3\t4000\t撮っ",
+            "とっ\t3\t3\t3500\t取っ",
+            "た\t4\t4\t1000\tた",
+            "とった\t3\t4\t9000\t撮った",
+        ];
+        let mut conn = vec![5i16];
+        conn.extend(std::iter::repeat_n(0i16, 25));
+        SystemDictionary::from_parts(id_def, &[words.join("\n")], conn).unwrap()
+    }
+
+    #[test]
+    fn align_written_sentence() {
+        let sys = small_dict();
+        let conv = Converter::new(&sys, None, Params::default());
+        let mut sc = Scorer::new(&conv, None);
+        let reading = "しゃしんをとった";
+        let chars: Vec<usize> = reading.char_indices().map(|(i, _)| i).chain([reading.len()]).collect();
+        let surfs = |t: &str, sc: &mut Scorer| conv.align(sc, reading, &chars, t).map(|(sp, s)| (sp, s.join("/")));
+        // 区切り方はコストの和の小さいほう（撮っ た は 4000 + 1000、撮った は 9000）
+        let (spans, s) = surfs("写真を撮った", &mut sc).unwrap();
+        assert_eq!(s, "写真/を/撮っ/た");
+        assert_eq!(spans.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), vec![(0, 4), (4, 5), (5, 7), (7, 8)]);
+        assert_eq!(surfs("写真を取った", &mut sc).unwrap().1, "写真/を/取っ/た");
+        // 辞書にない書き方は、かなのままなら当てはまる
+        assert_eq!(surfs("写真をトッた", &mut sc).unwrap().1, "写真/を/トッ/た");
+        // 読みと合わない文・辞書にない書き方は当てはまらない
+        assert!(surfs("写真を盗った", &mut sc).is_none());
+        assert!(surfs("写真を撮る", &mut sc).is_none());
+        // 当てはめた区切りで候補を並べ、書いた表記を 1 位にする
+        let (spans, s) = conv.align(&mut sc, reading, &chars, "写真を取った").unwrap();
+        let segs = conv.build(&mut sc, reading, &chars, &spans, Some(&s), "<BOS>", 5).unwrap();
+        let got: Vec<&str> = segs.iter().map(|x| x.surface.as_str()).collect();
+        assert_eq!(got, vec!["写真", "を", "取っ", "た"]);
+        assert!(segs.iter().all(|x| x.surface == x.candidates[0].surface));
+        assert!(segs[2].candidates.iter().any(|c| c.surface == "撮っ"));
     }
 }
