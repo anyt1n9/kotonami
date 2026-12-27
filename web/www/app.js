@@ -149,6 +149,7 @@ async function boot() {
 async function loadZenz(z) {
   const state = $('zenzState');
   if (!z) { state.textContent = '（このページには入っていません）'; $('optZenz').checked = false; $('optZenz').disabled = true; return; }
+  if (z.name) $('zenzName').textContent = z.name;
   const ents = {};
   let done = 0;
   for (const url of z.parts) {

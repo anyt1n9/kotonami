@@ -153,7 +153,7 @@ user.save("学習.json".as_ref())?;                                             
 
 ```bash
 scripts/fetch_data.sh && scripts/build_base.sh   # 辞書と基礎の記録（上と同じ。基礎の記録はなくても動く）
-scripts/get_zenz.sh xsmall data/zenz-web         # ブラウザ版に入れる小さい zenz（なくても動く）
+scripts/get_zenz.sh                              # zenz（PC 版と同じ small。なくても動く）
 scripts/build_web.sh                             # web/dist/ に組み立てる（wasm32-unknown-unknown を rustup で足す）
 python3 -m http.server -d web/dist               # http://localhost:8000/ を開く（静的なファイルを置ける所なら、どこでも動く）
 ```
@@ -171,9 +171,12 @@ python3 -m http.server -d web/dist               # http://localhost:8000/ を開
   （メモリは 2026-12-18 に測ったもの。そのあと基礎の記録に芯の組の行と語のベクトルを、2026-12-25 に文字の言語モデル（広げて約 41MB）を足した）。
   1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った。文を打ち終えてから変換するときは、画面に出すまで 20〜50 ミリ秒）。
 - 文字の言語モデルは、基礎の記録を使う設定のときだけ使う（設定で基礎の記録を切ると、どちらも使わない）。
-- zenz（`data/zenz-web/` に置いた xsmall）は、別の zip 2 つ（約 36MB）にして、変換が使えるようになってから、うしろで読み込む
-  （読み終わるまでは zenz なしで変換する）。基礎の記録を使う設定で、設定の「zenz で文全体を選び直す」がオンのときだけ使う。
-  zenz に読みから文を書かせるので、8 字以上の読みの変換に 0.5〜1.2 秒ほどかかる（Node で、ほかの計算を動かしながら測った。スマホではもっとかかる）。
+- zenz（`data/zenz/` に置いた small。PC 版と同じなので、精度も PC 版と同じ）は、別の zip 8 つ（約 146MB）にして、変換が使えるように
+  なってから、うしろで読み込む（読み終わるまでは zenz なしで変換する）。基礎の記録を使う設定で、設定の「zenz で文全体を選び直す」が
+  オンのときだけ使う。zenz に読みから文を書かせるので、8 字以上の読みの変換に 1.5〜3.3 秒ほどかかり、そのあいだページは止まる
+  （Node で測った。スマホではもっとかかる）。WebAssembly のメモリは約 580MB。
+  軽くするなら、`scripts/get_zenz.sh xsmall data/zenz-web` で小さい xsmall（約 45MB）を取り、`ZENZ=data/zenz-web scripts/build_web.sh` で
+  組み立てる（変換は 0.4〜1.2 秒・メモリは約 330MB になるが、精度は下がる。DESIGN.md）。
 - 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる。話題の行は捨てない）。
   精度はほぼ同じ（DESIGN.md）。
 

@@ -3,12 +3,12 @@
 # 変換の最後に、文の候補のどれが読みに合うかを比べるのに使う（engine/src/zenz.rs。Rust 版とブラウザ版だけ）。
 #
 #   使い方：scripts/get_zenz.sh [small|xsmall] [置き場所]   （既定は small と data/zenz）
-#     small ：zenz-v2.5-small（9 千万パラメータ。重み 約 180MB。精度が高い。PC 版が使う）
-#     xsmall：zenz-v2.5-xsmall（2 千万パラメータ。重み 約 45MB。速い。ブラウザ版が使う：
-#             scripts/get_zenz.sh xsmall data/zenz-web として、scripts/build_web.sh の前に置く）
+#     small ：zenz-v2.5-small（9 千万パラメータ。重み 約 180MB。精度が高い。PC 版とブラウザ版が使う）
+#     xsmall：zenz-v2.5-xsmall（2 千万パラメータ。重み 約 45MB。速いが精度は下がる。ブラウザ版を軽くするなら、
+#             scripts/get_zenz.sh xsmall data/zenz-web として、ZENZ=data/zenz-web scripts/build_web.sh）
 #
 # zenz は Keita Miwa さんが Hugging Face で CC BY-SA 4.0 で配っているモデル。重みは変えずに使う
-# （読み込むときに f32 にするだけ）。出典とライセンスは data/zenz/SOURCE.txt に書いて残す。
+# （BF16 のまま読み、計算のときに f32 に広げるだけ）。出典とライセンスは data/zenz/SOURCE.txt に書いて残す。
 # 取り直すと data/zenz/ の中身を入れ替える。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)/data"
@@ -52,7 +52,7 @@ zenz-v2.5-$size
   学習に使われた文章：zenz-v2.5-dataset（https://huggingface.co/datasets/Miwa-Keita/zenz-v2.5-dataset）
     Wikipedia 日本語版をもとにした部分（CC BY-SA 4.0）と、llm-jp-corpus v3 の Common Crawl に由来する部分
     （ODC-BY と Common Crawl の利用規約）
-kotonami は重みを変えずに使う（読み込むときに BF16 を f32 にするだけ）。モデルの説明は README.md（配布元のもの）。
+kotonami は重みを変えずに使う（BF16 のまま読み、計算のときに f32 に広げるだけ）。モデルの説明は README.md（配布元のもの）。
 EOF
 rm -rf "$out"
 mkdir -p "$out"

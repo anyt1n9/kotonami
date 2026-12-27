@@ -1165,6 +1165,11 @@ zenz は読みから文を書くように学習してあるので、書かせた
   ブラウザ版の WebAssembly のメモリは 363MB → 333MB。
 - 試して入れなかったもの：zenz-v2.5-medium（3 億パラメータ・重み 620MB）は、ブラウザ版には大きく、PC でも small の 3 倍ほどかかるので、
   まだ測っていない。
+- ブラウザ版も small にした（2026-12-27）。速さより精度をとる（ブラウザ版は試すためのもの）。精度は PC 版の small の列と同じになる
+  （同じエンジン・同じ設定。基礎の記録の回数の少ない行を捨てる分の差は、前に測ったとおりほぼない）。
+  読み込む zenz は約 36MB → 約 146MB（zip 8 つ）、WebAssembly のメモリは約 580MB、8 字以上の読みの変換は 1.5〜3.3 秒
+  （Node で、ほかの計算を動かさずに測った。xsmall は同じ文で 0.4〜1.0 秒）。変換のあいだページは止まる。
+  `ZENZ=data/zenz-web scripts/build_web.sh` とすれば xsmall で組み立てられる。
 
 ## 2. 変換の仕組み
 
@@ -1233,7 +1238,7 @@ zenz は読みから文を書くように学習してあるので、書かせた
 |---|---|---|
 | Mozc のオープンソース版の辞書・つながりのコスト | Mozc：BSD-3-Clause、辞書：IPAdic のライセンス・沖縄辞書（パブリックドメイン） | 配布するときは、ライセンスの全文（data/mozc/LICENSE・README.txt）を同梱する |
 | sudachi.rs・SudachiPy・SudachiDict core（自分の文章を読むとき） | Apache-2.0 | 配布するときはライセンスと NOTICE を同梱する |
-| zenz-v2.5-small・xsmall（Keita Miwa さんが Hugging Face で公開している、かな漢字変換用の GPT-2。`scripts/get_zenz.sh` で版と sha256 を決めて取る） | CC BY-SA 4.0。small は ku-nlp/gpt2-small-japanese-char（CC BY-SA 4.0）をもとにしたもの、xsmall もそのトークナイザを使う | リポジトリには入れない。重みは変えずに使う（読むときに f32 にするだけ）。人に渡すときは、作者・配布元・版・ライセンスの URI（data/zenz/SOURCE.txt）と配布元の説明（README.md）を添え、CC BY-SA 4.0 で渡す。ブラウザ版は重みのファイルを 20MiB ずつに切って入れる（つなげば元と同じ。ライセンスは、形式に合わせるための技術的な変更を認めている：2 条 a 項 4 号） |
+| zenz-v2.5-small・xsmall（Keita Miwa さんが Hugging Face で公開している、かな漢字変換用の GPT-2。`scripts/get_zenz.sh` で版と sha256 を決めて取る） | CC BY-SA 4.0。small は ku-nlp/gpt2-small-japanese-char（CC BY-SA 4.0）をもとにしたもの、xsmall もそのトークナイザを使う | リポジトリには入れない。重みは変えずに使う（BF16 のまま読み、計算のときに f32 に広げるだけ）。人に渡すときは、作者・配布元・版・ライセンスの URI（data/zenz/SOURCE.txt）と配布元の説明（README.md）を添え、CC BY-SA 4.0 で渡す。ブラウザ版は重みのファイルを 20MiB ずつに切って入れる（つなげば元と同じ。ライセンスは、形式に合わせるための技術的な変更を認めている：2 条 a 項 4 号） |
 | zenz-v2.5 の学習に使われた文章（zenz-v2.5-dataset。作者が公開） | Wikipedia 日本語版をもとにした部分は CC BY-SA 4.0、llm-jp-corpus v3 の Common Crawl に由来する部分は ODC-BY と Common Crawl の利用規約 | kotonami は文章を取ってこない・使わない（できあがったモデルを使うだけ）。出典として SOURCE.txt に書く |
 | Rust の部品（44 個） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など | 配布するときは著作権の表示とライセンスの全文を添える（依存の一覧から集める） |
 | ブラウザ版（web/dist。辞書・基礎の記録・文字の言語モデル・zenz・エンジンの部品を含む） | 上のそれぞれ | scripts/build_web.sh が licenses/ に、Mozc の全文・基礎の記録と文字の言語モデルの出典と変更・CC BY-SA 3.0・使った青空文庫の作品の一覧・Tatoeba の投稿者の一覧・zenz の出典と配布元の説明・エンジンに入った部品（cargo tree で集めた 16 個）のライセンスの全文を置き、データのどの zip にも入れる。ページからもリンクする（CC BY-SA 4.0 はライセンスの URI へのリンク） |
