@@ -5,9 +5,9 @@
 #   ページが読み込むときに広げる。どの zip にもライセンスの表示（licenses/）を一緒に入れる。
 #   基礎の記録は、ブラウザで軽く読めるように、回数が MIN（既定 10）より少ない行を捨てる（精度はほぼ同じ。DESIGN.md）。
 #   基礎の記録がなければ、辞書だけで動くページになる（文字の言語モデル data/base/charlm.bin も、なければ使わない）。
-#   zenz（読みから文を書き、文の候補に点をつける小さな言語モデル）は、data/zenz/ に置いてあれば入れる（scripts/get_zenz.sh。
-#   PC 版と同じ small、約 180MB。ZENZ=data/zenz-web として、scripts/get_zenz.sh xsmall data/zenz-web で取った xsmall（約 45MB）を
-#   入れれば、軽く速くなるが精度は下がる）。重みは 20MiB ずつに切って、別の zip（data/kotonami-zenz-*.zip）にまとめる。
+#   zenz（読みから文を書き、文の候補に点をつける小さな言語モデル）は、data/zenz-web/ に置いてあれば入れる
+#   （scripts/get_zenz.sh small data/zenz-web で small、約 180MB。xsmall を置けば、軽く速くなるが精度は下がる。
+#   ZENZ=data/zenz とすれば PC 版と同じもの）。重みは 20MiB ずつに切って、別の zip（data/kotonami-zenz-*.zip）にまとめる。
 #   ページは辞書を読み終えて使えるようになってから、うしろで読み込む。基礎の記録がなければ入れない。
 # 先に scripts/fetch_data.sh（辞書）と、使うなら scripts/build_base.sh（基礎の記録）を動かしておく。
 # rustup・cargo・python3 を使う。
@@ -18,7 +18,7 @@ min="${MIN:-10}"
 out=web/dist
 mozc=data/mozc
 base=data/base
-zenz="${ZENZ:-data/zenz}"
+zenz="${ZENZ:-data/zenz-web}"
 
 [ -s "$mozc/dictionary00.txt" ] || { echo "辞書がありません。先に scripts/fetch_data.sh を動かしてください" >&2; exit 1; }
 

@@ -39,7 +39,7 @@
 ```bash
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
 scripts/build_base.sh                 # 基礎の記録と文字の言語モデルを作る（なくても動く。約 1.4GB を取ってきて約 16 分・メモリ約 8GB。作ったら元の文章は消す）
-scripts/get_zenz.sh                   # zenz を data/zenz/ に取ってくる（なくても動く。約 180MB。xsmall をつけると約 45MB の小さいもの）
+scripts/get_zenz.sh                   # zenz を data/zenz/ に取ってくる（なくても動く。medium、約 620MB。small をつけると約 180MB で速い）
 cargo build --release
 ./target/release/kotonami-try --learn 自分の文章のフォルダ   # 試し打ち（下）
 ./target/release/kotonami-demo
@@ -57,8 +57,8 @@ zenz `data/zenz/` があれば、`kotonami-try`・`kotonami-eval` は文全体�
 zenz に読みから書かせた文（区切り方が違ってもよい）に、読みと前の文章から点をつけて選び直す。8 字より短い読みでは使わない。
 `--no-zenz` で使わない。`--params '{"zenz_gen": 0}'` で文を書かせない。`kotonami-eval --zenz 置き場所` で別のもの、
 `--zenz-threads 数` で計算に使うスレッドの数（既定は 4 まで）。`kotonami-tune` と、Python 版と同じ出力の `kotonami-demo` は使わない。
-1 文に 0.5〜2 秒ほど余計にかかる（長い文ほどかかる）。Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」
-「zenz に文を書かせて、候補にない文も拾う」）。
+medium では 1 文に 2.5 秒ほど余計にかかり（説明文で測った平均。長い文ほどかかる。small なら 0.85 秒）、メモリはいちばん多いときで約 1.6GB（small は約 700MB）。Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」
+「zenz に文を書かせて、候補にない文も拾う」「PC 版の zenz を medium にする」）。
 基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
 `kotonami-eval` は `--base ファイル` で別の記録、`--conds AC` で一部の条件だけ測る。条件 `E` は記録が空で文脈がある、
 はじめて使うとき。`--docs` でテストの文章を空の行で別の文書に分ける。`--whole` で句読点で分けずに 1 文ずつ変換して確かめる。`--alts` で「{聞|聴}いて」のような印を読み、どの書き方でも正解にする。`--variants` で、正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も数えた「書き分けを許す」割合も出す。`--reverse` で、学ぶときと文脈を作るときに、
@@ -153,7 +153,7 @@ user.save("学習.json".as_ref())?;                                             
 
 ```bash
 scripts/fetch_data.sh && scripts/build_base.sh   # 辞書と基礎の記録（上と同じ。基礎の記録はなくても動く）
-scripts/get_zenz.sh                              # zenz（PC 版と同じ small。なくても動く）
+scripts/get_zenz.sh small data/zenz-web          # ブラウザ版に入れる zenz（small。なくても動く）
 scripts/build_web.sh                             # web/dist/ に組み立てる（wasm32-unknown-unknown を rustup で足す）
 python3 -m http.server -d web/dist               # http://localhost:8000/ を開く（静的なファイルを置ける所なら、どこでも動く）
 ```
@@ -171,12 +171,12 @@ python3 -m http.server -d web/dist               # http://localhost:8000/ を開
   （メモリは 2026-12-18 に測ったもの。そのあと基礎の記録に芯の組の行と語のベクトルを、2026-12-25 に文字の言語モデル（広げて約 41MB）を足した）。
   1 回の変換は 1〜7 ミリ秒（Node・Chromium で測った。文を打ち終えてから変換するときは、画面に出すまで 20〜50 ミリ秒）。
 - 文字の言語モデルは、基礎の記録を使う設定のときだけ使う（設定で基礎の記録を切ると、どちらも使わない）。
-- zenz（`data/zenz/` に置いた small。PC 版と同じなので、精度も PC 版と同じ）は、別の zip 8 つ（約 146MB）にして、変換が使えるように
+- zenz（`data/zenz-web/` に置いた small。精度は PC 版で small を使うときと同じ）は、別の zip 8 つ（約 146MB）にして、変換が使えるように
   なってから、うしろで読み込む（読み終わるまでは zenz なしで変換する）。基礎の記録を使う設定で、設定の「zenz で文全体を選び直す」が
   オンのときだけ使う。zenz に読みから文を書かせるので、8 字以上の読みの変換に 1.5〜3.3 秒ほどかかり、そのあいだページは止まる
   （Node で測った。スマホではもっとかかる）。WebAssembly のメモリは約 580MB。
-  軽くするなら、`scripts/get_zenz.sh xsmall data/zenz-web` で小さい xsmall（約 45MB）を取り、`ZENZ=data/zenz-web scripts/build_web.sh` で
-  組み立てる（変換は 0.4〜1.2 秒・メモリは約 330MB になるが、精度は下がる。DESIGN.md）。
+  軽くするなら、`scripts/get_zenz.sh xsmall data/zenz-web` で小さい xsmall（約 45MB）を置いて組み立てる
+  （変換は 0.4〜1.2 秒・メモリは約 330MB になるが、精度は下がる。DESIGN.md）。
 - 基礎の記録は、回数が 10 より少ない行を捨てた軽いもの（`MIN=5 scripts/build_web.sh` で変えられる。話題の行は捨てない）。
   精度はほぼ同じ（DESIGN.md）。
 
@@ -252,7 +252,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | 青空文庫の書架情報（作家別作品一覧拡充版。どの作品を使うかを決める） | CC BY 4.0（青空文庫）。出典は `data/base/SOURCE.txt` |
 | Tatoeba の日本語の文（基礎の記録と文字の言語モデルの元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
 | Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録と文字の言語モデルの元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
-| zenz-v2.5-small・xsmall（作者 Keita Miwa さん。`scripts/get_zenz.sh` で Hugging Face から版を決めて取ってくる。リポジトリには入れない） | CC BY-SA 4.0。small は ku-nlp/gpt2-small-japanese-char（CC BY-SA 4.0）をもとにしたもの。学習に使われた文章は Wikipedia 日本語版（CC BY-SA 4.0）と llm-jp-corpus v3 の Common Crawl に由来する部分（ODC-BY と Common Crawl の利用規約）。kotonami は重みを変えずに使う。出典を `data/zenz/SOURCE.txt` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
+| zenz-v2.5-medium・small・xsmall（作者 Keita Miwa さん。`scripts/get_zenz.sh` で Hugging Face から版を決めて取ってくる。リポジトリには入れない） | CC BY-SA 4.0。medium は ku-nlp/gpt2-medium-japanese-char、small は ku-nlp/gpt2-small-japanese-char（どちらも CC BY-SA 4.0）をもとにしたもの。学習に使われた文章は Wikipedia 日本語版（CC BY-SA 4.0）と llm-jp-corpus v3 の Common Crawl に由来する部分（ODC-BY と Common Crawl の利用規約）。kotonami は重みを変えずに使う。出典を `data/zenz/SOURCE.txt` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録と文字の言語モデルと zenz を含む） | 上の辞書・基礎の記録・zenz のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |

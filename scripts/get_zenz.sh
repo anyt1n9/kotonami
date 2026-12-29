@@ -2,17 +2,20 @@
 # zenz（かな漢字変換用に学習された小さな GPT-2）を data/zenz/ に取ってくる。
 # 変換の最後に、文の候補のどれが読みに合うかを比べるのに使う（engine/src/zenz.rs。Rust 版とブラウザ版だけ）。
 #
-#   使い方：scripts/get_zenz.sh [small|xsmall] [置き場所]   （既定は small と data/zenz）
-#     small ：zenz-v2.5-small（9 千万パラメータ。重み 約 180MB。精度が高い。PC 版とブラウザ版が使う）
-#     xsmall：zenz-v2.5-xsmall（2 千万パラメータ。重み 約 45MB。速いが精度は下がる。ブラウザ版を軽くするなら、
-#             scripts/get_zenz.sh xsmall data/zenz-web として、ZENZ=data/zenz-web scripts/build_web.sh）
+#   使い方：scripts/get_zenz.sh [medium|small|xsmall] [置き場所]   （既定は medium と data/zenz）
+#     medium：zenz-v2.5-medium（3 億パラメータ。重み 約 620MB。精度がいちばん高いが、遅い。PC 版が使う）
+#     small ：zenz-v2.5-small（9 千万パラメータ。重み 約 180MB。ブラウザ版が使う：
+#             scripts/get_zenz.sh small data/zenz-web として、scripts/build_web.sh の前に置く。
+#             PC 版を速くするなら、scripts/get_zenz.sh small として data/zenz/ に置く）
+#     xsmall：zenz-v2.5-xsmall（2 千万パラメータ。重み 約 45MB。速いが精度は下がる。ブラウザ版をもっと軽くするなら、
+#             scripts/get_zenz.sh xsmall data/zenz-web）
 #
 # zenz は Keita Miwa さんが Hugging Face で CC BY-SA 4.0 で配っているモデル。重みは変えずに使う
 # （BF16 のまま読み、計算のときに f32 に広げるだけ）。出典とライセンスは data/zenz/SOURCE.txt に書いて残す。
 # 取り直すと data/zenz/ の中身を入れ替える。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)/data"
-size=${1:-small}
+size=${1:-medium}
 out="${2:-$root/zenz}"
 # 版を決めて取る（評価の結果がいつも同じになるように）
 case $size in
@@ -28,8 +31,14 @@ case $size in
     sha256=eab9705e53bf61805d168644ec8f2a63945ce934f5bc2b224068f68796f855bf
     based="トークナイザ：ku-nlp/gpt2-small-japanese-char のもの（https://huggingface.co/ku-nlp/gpt2-small-japanese-char 。CC BY-SA 4.0）"
     ;;
+  medium)
+    repo=Miwa-Keita/zenz-v2.5-medium
+    rev=623bc8edf5417129b8269b628223d08245e9c68e
+    sha256=0c6168ed97ceab703e77116f137f331e356924d02810cebb8e18bfac51d82397
+    based="元のモデル：ku-nlp/gpt2-medium-japanese-char（https://huggingface.co/ku-nlp/gpt2-medium-japanese-char 。CC BY-SA 4.0）"
+    ;;
   *)
-    echo "small か xsmall を指定してください" >&2
+    echo "medium か small か xsmall を指定してください" >&2
     exit 1
     ;;
 esac
