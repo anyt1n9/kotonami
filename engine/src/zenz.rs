@@ -845,6 +845,20 @@ pub enum Format {
 
 /// 文字単位の GPT-2（京都大学の ku-nlp/gpt2-medium-japanese-char など、CC BY-SA 4.0）。次の語の予測で、
 /// 左の文章のあとに候補の表記が続く確率を出す（engine/predict.rs）。zenz と同じ形のモデルなので、同じ計算で読む。
+/// 長さ len のトークン列を lim 以下にするために、頭から切る数。step が 0 なら 1 つずつずらし、
+/// そうでなければ step の倍数で切る（残るのは lim − step + 1 から lim）。
+fn window_cut(len: usize, lim: usize, step: usize) -> usize {
+    if len <= lim {
+        return 0;
+    }
+    let over = len - lim;
+    if step == 0 {
+        over
+    } else {
+        over.div_ceil(step) * step
+    }
+}
+
 /// 計算した左の文章：トークン・キーと値・次のトークンの対数確率。
 type Prompt = (Vec<u32>, Kv, Vec<f32>);
 
@@ -879,12 +893,12 @@ impl CharGpt {
     }
 
     /// <s> 左の文章 のトークン列（左の文章は、位置の数の半分のトークンまで、後ろから）。
-    fn prompt_ids(&self, left: &str) -> Vec<u32> {
+    /// step が 0 でなければ、長すぎるときは頭を step トークンずつまとめて切る（残るのは lim − step から lim トークン）。
+    /// 左の文章に字が足されていくあいだ切る所が変わらないので、前の計算を使い回せる。
+    fn prompt_ids(&self, left: &str, step: usize) -> Vec<u32> {
         let mut ids = self.tok.encode(&left.replace(' ', "\u{3000}"));
         let lim = self.model.max_pos / 2;
-        if ids.len() > lim {
-            ids.drain(..ids.len() - lim);
-        }
+        ids.drain(..window_cut(ids.len(), lim, step));
         let mut pid = vec![self.bos];
         pid.extend(ids);
         pid
@@ -892,8 +906,14 @@ impl CharGpt {
 
     /// 左の文章の次のトークンの対数確率（語彙の数だけ）を choose に渡して点をつける候補を選ばせ、
     /// その候補ごとの log P(候補 | <s> 左の文章) を返す（左の文章の計算は 1 回だけ）。空の候補は 0。
-    pub fn score_chosen(&self, left: &str, choose: impl FnOnce(&[f32]) -> Vec<String>) -> (Vec<String>, Vec<f64>) {
-        let pid = self.prompt_ids(left);
+    /// step は左の文章が長すぎるときの切り方（prompt_ids）。
+    pub fn score_chosen(
+        &self,
+        left: &str,
+        step: usize,
+        choose: impl FnOnce(&[f32]) -> Vec<String>,
+    ) -> (Vec<String>, Vec<f64>) {
+        let pid = self.prompt_ids(left, step);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_mut() {
             Some(c) if c.0 == pid => {}
@@ -938,7 +958,7 @@ impl CharGpt {
     /// 空の候補は 0。
     pub fn score(&self, left: &str, cands: &[String]) -> Vec<f64> {
         let fix = |s: &str| s.replace(' ', "\u{3000}");
-        let pid = self.prompt_ids(left);
+        let pid = self.prompt_ids(left, 0);
         let keep: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].is_empty()).collect();
         if keep.is_empty() {
             return vec![0.0; cands.len()];
@@ -1136,6 +1156,46 @@ mod tests {
         let rows: Vec<usize> = (0..s.len() - 1).collect();
         let lp = m.forward(&s[..s.len() - 1], &depth, &vis, 0, &mut kv, &rows);
         (n..s.len()).map(|j| lp[j - 1][s[j] as usize] as f64).sum()
+    }
+
+    #[test]
+    fn extend_matches_prefix() {
+        let m = tiny();
+        let all = [1u32, 4, 7, 2, 9, 3];
+        let (_, f_all) = m.prefix(&all);
+        let (mut kv, _) = m.prefix(&all[..3]);
+        let f_ext = m.extend(&mut kv, &all[3..]);
+        assert_eq!(kv.len, all.len());
+        for (a, b) in f_all.iter().zip(&f_ext) {
+            assert!((a - b).abs() < 1e-5, "{a} {b}");
+        }
+        // 候補に点をつけたあと切り戻せば、もう一度同じ点がつく
+        let seqs = vec![[&all[..], &[5, 2]].concat(), [&all[..], &[8, 6, 2]].concat()];
+        let a = m.score_after(&mut kv, &f_ext, &seqs, all.len());
+        kv.truncate(all.len(), m.d);
+        let b = m.score_after(&mut kv, &f_ext, &seqs, all.len());
+        assert_eq!(a, b);
+        for (s, v) in seqs.iter().zip(&a) {
+            let p = plain(&m, s, all.len());
+            assert!((p - v).abs() < 1e-4, "{p} {v}");
+        }
+    }
+
+    #[test]
+    fn window_cut_is_stable() {
+        assert_eq!(window_cut(512, 512, 128), 0);
+        assert_eq!(window_cut(513, 512, 128), 128);
+        assert_eq!(window_cut(640, 512, 128), 128);
+        assert_eq!(window_cut(641, 512, 128), 256);
+        assert_eq!(window_cut(600, 512, 0), 88);
+        let mut prev = 0;
+        for len in 513..2000 {
+            let c = window_cut(len, 512, 128);
+            let kept = len - c;
+            assert!((385..=512).contains(&kept), "{len} {kept}");
+            assert!(c >= prev && c.is_multiple_of(128));
+            prev = c;
+        }
     }
 
     #[test]

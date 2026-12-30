@@ -118,6 +118,7 @@ class Params:
     pred_gpt_lm: float = 0.0
     pred_gpt_cands: int = 20
     pred_gpt_ctx: int = 0
+    pred_gpt_step: int = 128
     pred_split: float = 1.0
     use_user: bool = True
     use_context: bool = True

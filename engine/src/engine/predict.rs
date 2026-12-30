@@ -356,7 +356,7 @@ impl<'a> Converter<'a> {
         let k = p.pred_gpt_cands;
         let mut out: Vec<NextCand> = Vec::new();
         let gleft = if p.pred_gpt_ctx > 0 { last_chars(left, p.pred_gpt_ctx) } else { left };
-        let (_, lps) = g.score_chosen(gleft, |first| {
+        let (_, lps) = g.score_chosen(gleft, p.pred_gpt_step, |first| {
             out = order(Some(first), need.max(k));
             out.iter().take(k).map(|c| c.surface.clone()).collect()
         });

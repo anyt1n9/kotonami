@@ -209,6 +209,9 @@ pub struct Params {
     pub pred_gpt_cands: usize,
     /// 次の語の予測：文字の GPT-2 に渡す左の文章の字数（0 なら、モデルが読める長さの半分まで）。短いほど速い
     pub pred_gpt_ctx: usize,
+    /// 次の語の予測：左の文章が GPT-2 の読める長さ（512 トークン）を超えたとき、頭を何トークンずつまとめて切るか。
+    /// 0 なら 1 字ずつずらす（前の計算を使い回せないので、語の打ち始めごとに計算し直す）
+    pub pred_gpt_step: usize,
     /// 打っている字全体からの予測：読みの前の部分を変換して、語をそのあとから始めるときに引く分
     pub pred_split: f64,
     pub use_user: bool,
@@ -285,6 +288,7 @@ impl Default for Params {
             pred_gpt_lm: 0.0,
             pred_gpt_cands: 20,
             pred_gpt_ctx: 0,
+            pred_gpt_step: 128,
             pred_split: 1.0,
             use_user: true,
             use_context: true,
