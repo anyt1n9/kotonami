@@ -105,6 +105,20 @@ class Params:
     zenz_gen_take: int = 1
     zenz_gen_change: float = 5.0
     zenz_gen_user: float = 4.0
+    # 次の語の予測（左の文章と、h のような打ちかけのローマ字からも出す。engine/src/engine/predict.rs）も Rust 版と
+    # ブラウザ版だけ。同じく名前だけ置く（Python の試作の predict は、Rust 版の predict と同じ、前からの予測変換）
+    pred_lm_w: float = 1.0
+    pred_cost_w: float = 0.25
+    pred_conn_w: float = 0.5
+    pred_freq_w: float = 0.0
+    pred_len_w: float = 0.5
+    pred_user_w: float = 1.0
+    pred_max_extra: int = 8
+    pred_gpt_w: float = 1.0
+    pred_gpt_lm: float = 0.0
+    pred_gpt_cands: int = 20
+    pred_gpt_ctx: int = 0
+    pred_split: float = 1.0
     use_user: bool = True
     use_context: bool = True
     use_base: bool = True

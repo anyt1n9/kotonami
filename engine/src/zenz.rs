@@ -13,6 +13,7 @@
 use anyhow::{bail, Context as _, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 // ---------------- トークナイザ（GPT-2 のバイト単位 BPE） ----------------
 
@@ -428,6 +429,16 @@ struct Kv {
     len: usize,
 }
 
+impl Kv {
+    /// 先頭の n トークンの分だけを残す（d は幅）。
+    fn truncate(&mut self, n: usize, d: usize) {
+        for x in self.k.iter_mut().chain(self.v.iter_mut()) {
+            x.truncate(n * d);
+        }
+        self.len = n;
+    }
+}
+
 /// safetensors の中の重みの 1 つ（値はファイルの中のまま。使うときに f32 にする。メモリを 2 重に使わないように）。
 struct Raw<'a> {
     bf16: bool,
@@ -480,6 +491,8 @@ fn parse_safetensors(b: &[u8]) -> Result<HashMap<String, Raw<'_>>> {
         let size = match dt {
             "BF16" => 2,
             "F32" => 4,
+            // 注意の向きを決める表（attn.bias・attn.masked_bias）は、計算の中で作るので読まない
+            "BOOL" | "U8" if k.ends_with(".attn.bias") || k.ends_with(".attn.masked_bias") => continue,
             _ => bail!("{k} の型 {dt} は読めません"),
         };
         if bytes.len() != size * shape.iter().product::<usize>() {
@@ -657,11 +670,32 @@ impl Gpt2 {
     /// prompt のあとに続く候補ごとの log P(候補のトークン列 | prompt)。seqs は prompt を含めた全体のトークン列
     /// （最後は </s>）。前の n トークン（全部の候補で同じ）は 1 回だけ計算し、残りは木にまとめて 1 回で計算する。
     fn score_seqs(&self, seqs: &[Vec<u32>], n: usize) -> Vec<f64> {
+        let (mut kv, first) = self.prefix(&seqs[0][..n]);
+        self.score_after(&mut kv, &first, seqs, n)
+    }
+
+    /// 前の部分だけを計算する（キーと値、次のトークンの対数確率）。
+    fn prefix(&self, pre: &[u32]) -> (Kv, Vec<f32>) {
         let mut kv = self.empty_kv();
-        let pre = &seqs[0][..n];
+        let n = pre.len();
         let depth: Vec<usize> = (0..n).collect();
         let vis: Vec<Vec<usize>> = (0..n).map(|r| (0..=r).collect()).collect();
         let first = self.forward(pre, &depth, &vis, 0, &mut kv, &[n - 1]).pop().unwrap_or_default();
+        (kv, first)
+    }
+
+    /// prefix(pre) の kv に、続くトークン add を足し、最後のトークンの次のトークンの対数確率を返す
+    /// （prefix(pre + add) と同じ）。
+    fn extend(&self, kv: &mut Kv, add: &[u32]) -> Vec<f32> {
+        let m = add.len();
+        let depth: Vec<usize> = (0..m).collect();
+        let vis: Vec<Vec<usize>> = (0..m).map(|r| (0..=r).collect()).collect();
+        let shared = kv.len;
+        self.forward(add, &depth, &vis, shared, kv, &[m - 1]).pop().unwrap_or_default()
+    }
+
+    /// prefix のあとに続く候補の点（score_seqs の残りの部分）。kv と first は prefix(seqs[0][..n]) のもの。
+    fn score_after(&self, kv: &mut Kv, first: &[f32], seqs: &[Vec<u32>], n: usize) -> Vec<f64> {
         // 候補の残り（最後の </s> は入力にしない）を木にまとめる
         let mut ids: Vec<u32> = Vec::new();
         let mut depth: Vec<usize> = Vec::new();
@@ -696,7 +730,7 @@ impl Gpt2 {
             })
             .collect();
         let rows: Vec<usize> = (0..ids.len()).collect();
-        let lps = if ids.is_empty() { Vec::new() } else { self.forward(&ids, &depth, &vis, n, &mut kv, &rows) };
+        let lps = if ids.is_empty() { Vec::new() } else { self.forward(&ids, &depth, &vis, n, kv, &rows) };
         seqs.iter()
             .zip(&paths)
             .map(|(s, path)| {
@@ -807,6 +841,123 @@ fn top_k(row: &[f32], k: usize) -> Vec<(f32, u32)> {
 pub enum Format {
     V2,
     V3,
+}
+
+/// 文字単位の GPT-2（京都大学の ku-nlp/gpt2-medium-japanese-char など、CC BY-SA 4.0）。次の語の予測で、
+/// 左の文章のあとに候補の表記が続く確率を出す（engine/predict.rs）。zenz と同じ形のモデルなので、同じ計算で読む。
+/// 計算した左の文章：トークン・キーと値・次のトークンの対数確率。
+type Prompt = (Vec<u32>, Kv, Vec<f32>);
+
+pub struct CharGpt {
+    tok: Tokenizer,
+    model: Gpt2,
+    bos: u32,
+    /// 前に計算した左の文章（トークン）と、そのキーと値・次のトークンの対数確率。1 語を打つあいだ左の文章は
+    /// 変わらないので、同じなら計算し直さない
+    cache: Mutex<Option<Prompt>>,
+}
+
+impl CharGpt {
+    pub fn parse(safetensors: &[u8], config_json: &str, vocab_json: &str, merges: &str) -> Result<CharGpt> {
+        let tok = Tokenizer::parse(vocab_json, merges)?;
+        let bos = *tok.vocab.get("<s>").context("語彙に <s> がありません")?;
+        Ok(CharGpt { tok, model: Gpt2::parse(safetensors, config_json)?, bos, cache: Mutex::new(None) })
+    }
+
+    /// 置き場所（scripts/get_chargpt.sh が作る）から読む。
+    pub fn open(dir: &Path) -> Result<CharGpt> {
+        let read = |f: &str| {
+            std::fs::read_to_string(dir.join(f)).with_context(|| format!("{} が読めません", dir.join(f).display()))
+        };
+        let st = std::fs::read(dir.join("model.safetensors"))
+            .with_context(|| format!("{} に model.safetensors がありません", dir.display()))?;
+        CharGpt::parse(&st, &read("config.json")?, &read("vocab.json")?, &read("merges.txt")?)
+    }
+
+    pub fn set_threads(&mut self, n: usize) {
+        self.model.threads = n.max(1);
+    }
+
+    /// <s> 左の文章 のトークン列（左の文章は、位置の数の半分のトークンまで、後ろから）。
+    fn prompt_ids(&self, left: &str) -> Vec<u32> {
+        let mut ids = self.tok.encode(&left.replace(' ', "\u{3000}"));
+        let lim = self.model.max_pos / 2;
+        if ids.len() > lim {
+            ids.drain(..ids.len() - lim);
+        }
+        let mut pid = vec![self.bos];
+        pid.extend(ids);
+        pid
+    }
+
+    /// 左の文章の次のトークンの対数確率（語彙の数だけ）を choose に渡して点をつける候補を選ばせ、
+    /// その候補ごとの log P(候補 | <s> 左の文章) を返す（左の文章の計算は 1 回だけ）。空の候補は 0。
+    pub fn score_chosen(&self, left: &str, choose: impl FnOnce(&[f32]) -> Vec<String>) -> (Vec<String>, Vec<f64>) {
+        let pid = self.prompt_ids(left);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.as_mut() {
+            Some(c) if c.0 == pid => {}
+            // 前の左の文章に字が足されただけなら、足された分だけ計算する（左の文章を打ち足していくとき）
+            Some(c) if pid.len() > c.0.len() && pid.starts_with(&c.0) => {
+                let add = &pid[c.0.len()..];
+                c.2 = self.model.extend(&mut c.1, add);
+                c.0 = pid.clone();
+            }
+            _ => {
+                let (kv, first) = self.model.prefix(&pid);
+                *cache = Some((pid.clone(), kv, first));
+            }
+        }
+        let (_, kv, first) = cache.as_mut().unwrap();
+        let first: &[f32] = first;
+        let cands = choose(first);
+        let keep: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].is_empty()).collect();
+        let seqs: Vec<Vec<u32>> = keep
+            .iter()
+            .map(|&i| {
+                let mut v = pid.clone();
+                v.extend(self.tok.encode(&cands[i].replace(' ', "\u{3000}")));
+                v
+            })
+            .collect();
+        let lps = if seqs.is_empty() { Vec::new() } else { self.model.score_after(kv, first, &seqs, pid.len()) };
+        kv.truncate(pid.len(), self.model.d);
+        let mut out = vec![0.0; cands.len()];
+        for (i, v) in keep.into_iter().zip(lps) {
+            out[i] = v;
+        }
+        (cands, out)
+    }
+
+    /// 表記の最初のトークン（空なら None）。
+    pub fn first_token(&self, s: &str) -> Option<u32> {
+        self.tok.encode(&s.replace(' ', "\u{3000}")).first().copied()
+    }
+
+    /// 候補ごとの log P(候補 | <s> 左の文章)（自然対数）。空白は全角の空白にする（モデルの学習に半角の空白がないので）。
+    /// 空の候補は 0。
+    pub fn score(&self, left: &str, cands: &[String]) -> Vec<f64> {
+        let fix = |s: &str| s.replace(' ', "\u{3000}");
+        let pid = self.prompt_ids(left);
+        let keep: Vec<usize> = (0..cands.len()).filter(|&i| !cands[i].is_empty()).collect();
+        if keep.is_empty() {
+            return vec![0.0; cands.len()];
+        }
+        let seqs: Vec<Vec<u32>> = keep
+            .iter()
+            .map(|&i| {
+                let mut v = pid.clone();
+                v.extend(self.tok.encode(&fix(&cands[i])));
+                v
+            })
+            .collect();
+        let lps = self.model.score_seqs(&seqs, pid.len());
+        let mut out = vec![0.0; cands.len()];
+        for (i, v) in keep.into_iter().zip(lps) {
+            out[i] = v;
+        }
+        out
+    }
 }
 
 pub struct Zenz {

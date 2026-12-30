@@ -45,6 +45,8 @@ pub struct Morph {
     pub cls: Cls,
     /// ひらがなで書いた内容語の、漢字で書いた形（同じ読み・同じ左 ID の語のうち、コストの一番小さい漢字の語）。表記の学習に使う
     pub kanji: Option<String>,
+    /// 右の品詞 ID（次の語とのつながりのコストに使う。日本語でない語は 0）
+    pub rid: u16,
 }
 
 /// 同じ表記の語の読みの候補と、全体の回数からの確率。
@@ -169,12 +171,12 @@ impl<'a> Reader<'a> {
             for (i, c) in run.char_indices() {
                 let d = is_digit(c);
                 if digit.is_some_and(|k| k != d) {
-                    out.push(Morph { surface: run[start..i].to_string(), reading: None, cls: Cls::OTHER, kanji: None });
+                    out.push(Morph { surface: run[start..i].to_string(), reading: None, cls: Cls::OTHER, kanji: None, rid: 0 });
                     start = i;
                 }
                 digit = Some(d);
             }
-            out.push(Morph { surface: run[start..].to_string(), reading: None, cls: Cls::OTHER, kanji: None });
+            out.push(Morph { surface: run[start..].to_string(), reading: None, cls: Cls::OTHER, kanji: None, rid: 0 });
             return;
         }
         let sys = self.sys;
@@ -268,7 +270,7 @@ impl<'a> Reader<'a> {
                     .map(|e| e.surface.to_string()),
                 _ => None,
             };
-            out.push(Morph { surface, reading, cls, kanji });
+            out.push(Morph { surface, reading, cls, kanji, rid: nd.rid });
         }
     }
 

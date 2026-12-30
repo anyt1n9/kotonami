@@ -291,10 +291,9 @@ function setRaw(raw, fromInput) {
   if (!raw) st.preds = [];
   else predTimer = setTimeout(() => {
     if (!st.raw || st.conv) return;
-    const kana = call({ cmd: 'kana', raw: st.raw }).kana;
-    const r = [...kana].length >= 2 ? call({ cmd: 'predict', raw: st.raw }) : { preds: [] };
-    if (r.keep) return; // 打ちかけのローマ字（かんsh）：前の予測のまま
-    st.preds = r.preds;
+    // 1 字目から（h のような打ちかけのローマ字でも）、確定した文章に続く語を出す
+    const r = call({ cmd: 'predict', raw: st.raw });
+    st.preds = r.preds || [];
     st.psel = -1;
     renderCands();
   }, 80);

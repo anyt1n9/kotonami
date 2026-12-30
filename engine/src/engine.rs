@@ -44,7 +44,10 @@ use crate::dictionary::SystemDictionary;
 use crate::text::sentences;
 use crate::text::{has_kanji, is_kanji_or_kata, last_chars, skeleton, stem, to_kata, word_key};
 use crate::user_model::{PairRef, SurfClsRef, UserModel, BOS, MID, NUM};
-use crate::zenz::Zenz;
+use crate::zenz::{CharGpt, Zenz};
+
+pub mod predict;
+pub use predict::{InputPred, NextCand};
 
 /// 小数の合計。Python 3.12 からの sum() と同じ、誤差を補う足し方（Neumaier の方法）。
 /// Python の試作と点数が最後の桁まで同じになるように、合計はすべてこれで足す。
@@ -184,6 +187,30 @@ pub struct Params {
     pub zenz_gen_change: f64,
     /// zenz：いちばんの候補の、あなたの記録にある書き方の区切りを、書かせた文が変えるなら、1 つごとにさらに引く分
     pub zenz_gen_user: f64,
+    /// 次の語の予測（predict.rs）：文字の言語モデルの確率（自然対数）に掛ける強さ
+    pub pred_lm_w: f64,
+    /// 次の語の予測：辞書のコスト / temp に掛ける強さ
+    pub pred_cost_w: f64,
+    /// 次の語の予測：直前の語とのつながりのコスト / temp に掛ける強さ
+    pub pred_conn_w: f64,
+    /// 次の語の予測：log(1 + 基礎の記録でのその表記の回数) に掛ける強さ
+    pub pred_freq_w: f64,
+    /// 次の語の予測：打った読みより長い 1 字ごとに足す分
+    pub pred_len_w: f64,
+    /// 次の語の予測：log(1 + あなたがその読みでその表記を選んだ回数) に掛ける強さ
+    pub pred_user_w: f64,
+    /// 次の語の予測：打った読みより何字長い語まで出すか
+    pub pred_max_extra: usize,
+    /// 次の語の予測：文字の GPT-2 の確率（自然対数）に掛ける強さ。0 なら GPT-2 を使わない
+    pub pred_gpt_w: f64,
+    /// 次の語の予測：GPT-2 を使うときに残す、文字の言語モデルの強さ
+    pub pred_gpt_lm: f64,
+    /// 次の語の予測：GPT-2 で点をつける候補の数
+    pub pred_gpt_cands: usize,
+    /// 次の語の予測：文字の GPT-2 に渡す左の文章の字数（0 なら、モデルが読める長さの半分まで）。短いほど速い
+    pub pred_gpt_ctx: usize,
+    /// 打っている字全体からの予測：読みの前の部分を変換して、語をそのあとから始めるときに引く分
+    pub pred_split: f64,
     pub use_user: bool,
     pub use_context: bool,
     pub use_base: bool,
@@ -247,6 +274,18 @@ impl Default for Params {
             zenz_gen_take: 1,
             zenz_gen_change: 5.0,
             zenz_gen_user: 4.0,
+            pred_lm_w: 1.0,
+            pred_cost_w: 0.25,
+            pred_conn_w: 0.5,
+            pred_freq_w: 0.0,
+            pred_len_w: 0.5,
+            pred_user_w: 1.0,
+            pred_max_extra: 8,
+            pred_gpt_w: 1.0,
+            pred_gpt_lm: 0.0,
+            pred_gpt_cands: 20,
+            pred_gpt_ctx: 0,
+            pred_split: 1.0,
             use_user: true,
             use_context: true,
             use_base: true,
@@ -1178,6 +1217,8 @@ pub struct Converter<'a> {
     pub lm: Option<&'a CharLm>,
     /// zenz（文全体の選び直しで残った候補に点をつける）
     pub zenz: Option<&'a Zenz>,
+    /// 文字の GPT-2（次の語の予測で、上位の候補に点をつける）
+    pub gpt: Option<&'a CharGpt>,
     pub params: Params,
 }
 
@@ -1251,12 +1292,18 @@ fn n_changes(a: &str, b: &str) -> usize {
 
 impl<'a> Converter<'a> {
     pub fn new(sys: &'a SystemDictionary, user: Option<&'a UserModel>, params: Params) -> Converter<'a> {
-        Converter { sys, user, base: None, lm: None, zenz: None, params }
+        Converter { sys, user, base: None, lm: None, zenz: None, gpt: None, params }
     }
 
     /// 基礎の記録（一般の文章から学んだもの）を使う。
     pub fn with_base(mut self, base: Option<&'a BaseModel>) -> Converter<'a> {
         self.base = base;
+        self
+    }
+
+    /// 文字の GPT-2（次の語の予測に使う）を使う。
+    pub fn with_gpt(mut self, gpt: Option<&'a CharGpt>) -> Converter<'a> {
+        self.gpt = gpt;
         self
     }
 

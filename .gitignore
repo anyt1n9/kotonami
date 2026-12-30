@@ -15,6 +15,8 @@ data/base/
 data/zenz/
 data/zenz-web/
 data/zenz-medium/
+# 次の語の予測に使う文字の GPT-2（scripts/get_chargpt.sh で取ってくる。出典とライセンス CC BY-SA 4.0 は data/chargpt/SOURCE.txt）
+data/chargpt/
 web/dist/
 # AI に作ってもらった確かめの文（scripts/prepare_tests.py。各 AI の規約を確かめるまで、リポジトリには入れない）
 data/tests/

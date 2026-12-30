@@ -327,6 +327,56 @@ pub fn to_kana(input: &str) -> String {
     out
 }
 
+/// 打ちかけのローマ字（h・ky・sh など）のあとに来うる、かなの頭。h なら は・ひ・ふ・へ・ほ。
+/// ほかの頭で始まるもの（ひ のあとの ひゃ）は入れない。子音 1 字なら っ（重ねたとき）、n なら ん も入れる。
+pub fn pending_starts(pending: &str) -> Vec<String> {
+    let p: String = pending.chars().map(narrow).collect();
+    let Some(c) = p.chars().next() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> =
+        TABLE.iter().filter(|(r, _)| r.len() > p.len() && r.starts_with(p.as_str())).map(|(_, k)| k.to_string()).collect();
+    if p.len() == 1 && c.is_ascii_lowercase() && !is_vowel(c) {
+        out.push(if c == 'n' { "ん" } else { "っ" }.to_string());
+    }
+    out.sort();
+    out.dedup();
+    let all = out.clone();
+    out.retain(|k| !all.iter().any(|k2| k2 != k && k.starts_with(k2.as_str())));
+    out
+}
+
+/// かなの頭（は・きょ）を打つときの、ローマ字の最初の字（いちばん短い打ち方の。ち は ti の t）。
+pub fn first_letter(kana: &str) -> Option<char> {
+    TABLE.iter().filter(|(_, k)| *k == kana).min_by_key(|(r, _)| r.len()).and_then(|(r, _)| r.chars().next())
+}
+
+/// 打った字を、読み（ひらがな）と、最後の打ちかけのローマ字に分ける（kyouh → きょう・h。n で終われば、ん ではなく n）。
+/// 途中に読めない英字があれば None。
+pub fn split_pending(raw: &str) -> Option<(String, String)> {
+    let s: String = raw.chars().map(narrow).filter(|c| !c.is_whitespace()).collect();
+    let tail: String = {
+        let t: Vec<char> = s.chars().rev().take_while(|c| c.is_ascii_alphabetic() || *c == '\'').collect();
+        t.into_iter().rev().collect()
+    };
+    // 最後の英字の並びは、読めるところまでかなにして、残りを打ちかけにする
+    let head = &s[..s.len() - tail.len()];
+    let mut kana = to_kana(head);
+    let tk = to_kana(&tail);
+    let pend: String = tk.chars().rev().take_while(|c| c.is_ascii_alphabetic() || *c == '\'').collect::<Vec<_>>().into_iter().rev().collect();
+    kana.push_str(&tk[..tk.len() - pend.len()]);
+    let mut pend = pend;
+    // n 1 字で終われば（nn・n' でなく）、まだ な行 かもしれない
+    if pend.is_empty() && tail.ends_with('n') && !tail.ends_with("nn") && kana.ends_with('ん') {
+        kana.pop();
+        pend = "n".to_string();
+    }
+    if leftover(&kana).is_some() || (!pend.is_empty() && pending_starts(&pend).is_empty()) {
+        return None;
+    }
+    Some((kana, pend))
+}
+
 /// 読めない英字が残っていれば、それを返す。
 pub fn leftover(kana: &str) -> Option<String> {
     let bad: String = kana.chars().filter(|c| c.is_ascii_alphabetic() || *c == '\'').collect();
@@ -336,6 +386,24 @@ pub fn leftover(kana: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending() {
+        assert_eq!(pending_starts("h"), ["っ", "は", "ひ", "ふ", "へ", "ほ"]);
+        assert_eq!(pending_starts("ky"), ["きぃ", "きぇ", "きゃ", "きゅ", "きょ"]);
+        assert_eq!(pending_starts("sh"), ["し"]);
+        assert!(pending_starts("n").contains(&"ん".to_string()));
+        assert!(pending_starts("n").contains(&"な".to_string()));
+        assert_eq!(first_letter("は"), Some('h'));
+        assert_eq!(first_letter("ち"), Some('t'));
+        assert_eq!(split_pending("kyounotenkiwah"), Some(("きょうのてんきわ".into(), "h".into())));
+        assert_eq!(split_pending("tenkihah"), Some(("てんきは".into(), "h".into())));
+        assert_eq!(split_pending("kyouha"), Some(("きょうは".into(), "".into())));
+        assert_eq!(split_pending("kan"), Some(("か".into(), "n".into())));
+        assert_eq!(split_pending("kann"), Some(("かん".into(), "".into())));
+        assert_eq!(split_pending("kyouhsh"), None);
+        assert_eq!(split_pending(""), Some(("".into(), "".into())));
+    }
 
     #[test]
     fn romaji() {

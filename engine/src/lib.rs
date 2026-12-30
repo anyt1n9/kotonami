@@ -70,6 +70,22 @@ pub fn open_zenz(dir: &Path, use_zenz: bool) -> anyhow::Result<Option<zenz::Zenz
     Ok(Some(z))
 }
 
+/// 次の語の予測に使う文字の GPT-2 の置き場所（scripts/get_chargpt.sh が置く）。
+pub fn chargpt_dir(data: &Path) -> PathBuf {
+    data.join("chargpt")
+}
+
+/// 文字の GPT-2 を、あれば読む（use が false なら読まない）。読んだらかかった時間を stderr に出す。
+pub fn open_chargpt(dir: &Path, use_gpt: bool) -> anyhow::Result<Option<zenz::CharGpt>> {
+    if !use_gpt || !dir.join("model.safetensors").exists() {
+        return Ok(None);
+    }
+    let t = std::time::Instant::now();
+    let g = zenz::CharGpt::open(dir)?;
+    eprintln!("（文字の GPT-2：{} を {:.1} 秒で読み込み）", dir.display(), t.elapsed().as_secs_f64());
+    Ok(Some(g))
+}
+
 /// 文字の言語モデルを、あれば読む（--no-lm なら use を false に）。読んだら大きさを stderr に出す。
 pub fn open_charlm(path: &Path, use_lm: bool) -> anyhow::Result<Option<charlm::CharLm>> {
     if !use_lm || !path.exists() {

@@ -5,6 +5,7 @@
 //!   --model    学習をこのファイルから読み、終わるときに保存する（つけなければ、どこにも保存しない）
 //!   --no-base  基礎の記録（data/base/base.tsv）・文字の言語モデル（data/base/charlm.bin）・zenz を使わない
 //!   --no-zenz  zenz（data/zenz/。scripts/get_zenz.sh で取ってくる）を使わない
+//!   --no-gpt   次の語の予測に文字の GPT-2（data/chargpt/。scripts/get_chargpt.sh で取ってくる）を使わない
 //!   --no-learn 確定した結果から学ばない
 
 use std::fs;
@@ -18,16 +19,20 @@ use kotonami_engine::base::BaseModel;
 use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params, Segment};
-use kotonami_engine::romaji::{leftover, to_kana};
+use kotonami_engine::romaji::{leftover, split_pending, to_kana};
 use kotonami_engine::user_model::{prev_marker, UserModel};
-use kotonami_engine::zenz::Zenz;
-use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
+use kotonami_engine::zenz::{CharGpt, Zenz};
+use kotonami_engine::{
+    base_file, chargpt_dir, charlm_file, data_dir, mozc_dir, open_chargpt, open_charlm, open_zenz, sudachi_dic, zenz_dir,
+};
+use kotonami_engine::engine::InputPred;
 
 const HELP: &str = "\
   読みをローマ字（kasawosasu）かひらがなで打って Enter → 変換の結果と候補を出す
   Enter だけ     いまの結果で確定する（続けて次の読みを打っても確定する）
   2-3            2 つ目の区切りを 3 番目の候補にする（2-3 4-1 のように並べてもよい）
-  読みのあとに ? 予測変換を見る（kansho?）
+  読みのあとに ? 予測を見る。この段落で確定した文章に続く語を出す（kansho?・h?・kyounotenkiwah?）
+  =2             2 番目の予測で確定する
   :段落          新しい段落にする（文脈を消す）
   :文            この段落で確定した文章を見る
   :忘れる 表記   覚えたその語の記録を消す（例 :忘れる 観賞）
@@ -142,6 +147,7 @@ struct Session<'a> {
     base: Option<&'a BaseModel>,
     lm: Option<&'a CharLm>,
     zenz: Option<&'a Zenz>,
+    gpt: Option<&'a CharGpt>,
     analyzer: Analyzer,
     user: UserModel,
     params: Params,
@@ -149,6 +155,10 @@ struct Session<'a> {
     /// この段落で確定した文章（文脈になる）
     para: String,
     pending: Option<Pending>,
+    /// 最後に出した予測（表記と読み）
+    preds: Vec<InputPred>,
+    /// 確定した最後の語の右の品詞 ID（段落の頭は 0、わからなければ None）。予測で次の語とのつながりを見る
+    last_rid: Option<u16>,
 }
 
 impl Session<'_> {
@@ -160,7 +170,24 @@ impl Session<'_> {
             }
             println!("  確定：{text}");
             self.para.push_str(&text);
+            self.last_rid = p.segs.last().map(|s| s.candidates[*p.pick.last().unwrap()].rid);
         }
+    }
+
+    /// 予測の n 番目（1 から）で確定する。
+    fn confirm_pred(&mut self, n: usize) {
+        self.confirm();
+        let Some(c) = n.checked_sub(1).and_then(|i| self.preds.get(i)).cloned() else {
+            println!("  予測の番号は 1〜{} です", self.preds.len());
+            return;
+        };
+        if self.learn {
+            self.user.learn_text(&c.surface, &mut self.analyzer, self.sysdict);
+        }
+        println!("  確定：{}", c.surface);
+        self.para.push_str(&c.surface);
+        self.last_rid = Some(c.word.rid);
+        self.preds.clear();
     }
 
     fn convert(&mut self, input: &str) {
@@ -168,6 +195,10 @@ impl Session<'_> {
             Some(s) => (s, true),
             None => (input, false),
         };
+        if predict {
+            self.predict(input);
+            return;
+        }
         let reading = to_kana(input);
         if reading.is_empty() {
             return;
@@ -183,18 +214,35 @@ impl Session<'_> {
             .with_zenz(self.zenz);
         let prev = prev_marker(&self.para);
         let t = Instant::now();
-        if predict {
-            let cands = conv.predict(&reading, Some(&ctx), N_CANDS, prev);
-            let list: Vec<String> = cands.iter().enumerate().map(|(i, c)| format!("{}.{}", i + 1, c.surface)).collect();
-            println!("  予測（{reading}…）：{}   ({:.1} ms)", list.join(" "), t.elapsed().as_secs_f64() * 1000.0);
-            return;
-        }
         let segs = conv.convert(&reading, Some(&ctx), N_CANDS, prev);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let pending = Pending { pick: vec![0; segs.len()], segs };
         pending.show();
         println!("    （{reading}・{ms:.1} ms。Enter で確定、候補を変えるときは 2-3 のように）");
         self.pending = Some(pending);
+    }
+
+    /// 打った字（打ちかけのローマ字があってもよい）から、この段落の文章に続く語を予測する。
+    fn predict(&mut self, input: &str) {
+        let Some((kana, pend)) = split_pending(input) else {
+            println!("  ローマ字として読めない所があります：{input}");
+            return;
+        };
+        if kana.is_empty() && pend.is_empty() {
+            return;
+        }
+        let ctx = Context::from_text(&self.para, &mut self.analyzer, self.params.context_chars);
+        let conv = Converter::new(self.sysdict, Some(&self.user), self.params.clone())
+            .with_base(self.base)
+            .with_lm(self.lm)
+            .with_zenz(self.zenz)
+            .with_gpt(self.gpt);
+        let rid = if self.para.is_empty() { Some(0) } else { self.last_rid };
+        let t = Instant::now();
+        self.preds = conv.predict_input(&self.para, &kana, &pend, rid, Some(&ctx), N_CANDS);
+        let list: Vec<String> =
+            self.preds.iter().enumerate().map(|(i, c)| format!("{}.{}", i + 1, c.surface)).collect();
+        println!("  予測（{kana}{pend}…）：{}   ({:.1} ms。=1 のように選ぶ)", list.join(" "), t.elapsed().as_secs_f64() * 1000.0);
     }
 
     fn save(&self, model: Option<&Path>) -> Result<()> {
@@ -213,7 +261,7 @@ impl Session<'_> {
 
 fn main() -> Result<()> {
     let (mut learn_paths, mut model, mut use_base, mut learn) = (Vec::new(), None, true, true);
-    let mut no_zenz = false;
+    let (mut no_zenz, mut no_gpt) = (false, false);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -223,9 +271,10 @@ fn main() -> Result<()> {
             "--model" => model = Some(PathBuf::from(it.next().context("--model のあとにファイルがありません")?)),
             "--no-base" => use_base = false,
             "--no-zenz" => no_zenz = true,
+            "--no-gpt" => no_gpt = true,
             "--no-learn" => learn = false,
             "-h" | "--help" => {
-                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-learn]\n{HELP}");
+                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-gpt] [--no-learn]\n{HELP}");
                 return Ok(());
             }
             s => bail!("知らない引数です：{s}（--help で使い方）"),
@@ -252,6 +301,7 @@ fn main() -> Result<()> {
     };
     let lm = open_charlm(&charlm_file(&data), use_base)?;
     let zenz = open_zenz(&zenz_dir(&data), use_base && !no_zenz)?;
+    let gpt = open_chargpt(&chargpt_dir(&data), use_base && !no_gpt)?;
 
     let mut user = match &model {
         Some(p) if p.exists() => {
@@ -295,12 +345,15 @@ fn main() -> Result<()> {
         base: base.as_ref(),
         lm: lm.as_ref(),
         zenz: zenz.as_ref(),
+        gpt: gpt.as_ref(),
         analyzer,
         user,
         params: Params::default(),
         learn,
         para: String::new(),
         pending: None,
+        preds: Vec::new(),
+        last_rid: Some(0),
     };
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -338,6 +391,7 @@ fn main() -> Result<()> {
                 "段落" | "new" => {
                     s.confirm();
                     s.para.clear();
+                    s.last_rid = Some(0);
                     println!("  （新しい段落）");
                 }
                 "忘れる" | "forget" if !arg.is_empty() => {
@@ -350,6 +404,20 @@ fn main() -> Result<()> {
                 }
                 "終わり" | "q" | "quit" | "exit" => break,
                 _ => println!("  知らないコマンドです（:help で一覧）"),
+            }
+            continue;
+        }
+        if let Some(n) = t.strip_prefix(['=', '＝']) {
+            let n: String = n
+                .chars()
+                .map(|c| match c {
+                    '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
+                    _ => c,
+                })
+                .collect();
+            match n.trim().parse::<usize>() {
+                Ok(k) => s.confirm_pred(k),
+                Err(_) => println!("  =1 のように番号を"),
             }
             continue;
         }

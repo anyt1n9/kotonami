@@ -19,9 +19,9 @@ use anyhow::{bail, Context as _, Result};
 use kotonami_engine::base::BaseModel;
 use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::{SurfaceIndex, SystemDictionary};
-use kotonami_engine::engine::{Candidate, Context, Converter, Params, Segment};
+use kotonami_engine::engine::{Candidate, Context, Converter, InputPred, Params, Segment};
 use kotonami_engine::reverse::Reader;
-use kotonami_engine::romaji::{leftover, to_kana};
+use kotonami_engine::romaji::{leftover, split_pending, to_kana};
 use kotonami_engine::text::has_kanji;
 use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, UserModel, BOS, NUM};
 use kotonami_engine::zenz::{Format, Zenz};
@@ -41,6 +41,8 @@ struct Seg {
     surface: String,
     cls: kotonami_engine::analyze::Cls,
     kanji: Option<String>,
+    /// 右の品詞 ID（次の語の予測で、つながりを見る）
+    rid: u16,
 }
 
 /// この段落で確定した 1 回分（変換して確定した文字列）。
@@ -77,8 +79,8 @@ struct State {
     para: Vec<Chunk>,
     /// 直前の変換の結果（確定するときに番号で選ぶ）
     last: Vec<Segment>,
-    /// 直前の予測変換の結果（候補と読み）
-    last_pred: Vec<(Candidate, String)>,
+    /// 直前の予測の結果
+    last_pred: Vec<InputPred>,
     /// 前回の保存から学習が変わったか
     dirty: bool,
     /// 辞書を表記から引く索引（はじめて文章から学ぶときに作る）
@@ -162,16 +164,6 @@ fn why_text(why: &str) -> String {
 
 fn cand_json(c: &Candidate) -> Value {
     json!({"s": c.surface, "why": why_text(&c.why)})
-}
-
-/// 予測に使う読み。打ちかけのローマ字が最後にあれば（かんsh）、まだ読みが決まらないので Err（前の予測のまま）。
-/// 読めない字があれば Ok(None)。
-fn predict_prefix(raw: &str) -> Result<Option<String>, ()> {
-    let kana = to_kana(raw);
-    if kana.ends_with(|c: char| c.is_ascii_alphabetic() || c == '\'') {
-        return Err(());
-    }
-    Ok((!kana.is_empty() && leftover(&kana).is_none()).then_some(kana))
 }
 
 impl State {
@@ -356,21 +348,26 @@ impl State {
                 json!({"segs": out})
             }
             "predict" => {
-                let reading = match predict_prefix(s("raw")) {
-                    Err(()) => return Ok(json!({"keep": true})),
-                    Ok(None) => {
-                        self.last_pred.clear();
-                        return Ok(json!({"preds": []}));
-                    }
-                    Ok(Some(r)) => r,
+                // 打った字（最後の打ちかけのローマ字もそのまま：kyounotenkiwah）から、この段落の文章に続く語を出す
+                let Some((kana, pend)) = split_pending(s("raw")) else {
+                    self.last_pred.clear();
+                    return Ok(json!({"preds": []}));
                 };
+                if kana.is_empty() && pend.is_empty() {
+                    self.last_pred.clear();
+                    return Ok(json!({"preds": []}));
+                }
                 let ctx = self.context();
-                let prev = prev_marker(&self.para_text());
-                self.last_pred = self.converter()?.predict_full(&reading, Some(&ctx), N_PRED, prev);
+                let left = self.para_text();
+                let rid = match self.para.last() {
+                    None => Some(0),
+                    Some(c) => c.segs.last().map(|g| g.rid),
+                };
+                self.last_pred = self.converter()?.predict_input(&left, &kana, &pend, rid, Some(&ctx), N_PRED);
                 let out: Vec<Value> = self
                     .last_pred
                     .iter()
-                    .map(|(c, r)| json!({"s": c.surface, "r": r, "why": why_text(&c.why)}))
+                    .map(|p| json!({"s": p.surface, "r": p.reading, "why": why_text(&p.word.why)}))
                     .collect();
                 json!({"preds": out})
             }
@@ -393,6 +390,7 @@ impl State {
                         surface: c.surface.clone(),
                         cls: c.cls,
                         kanji: kanji_of(g),
+                        rid: c.rid,
                     });
                 }
                 let text: String = segs.iter().map(|g| g.surface.as_str()).collect();
@@ -403,11 +401,27 @@ impl State {
             }
             "confirm_pred" => {
                 let i = cmd["i"].as_u64().context("i がありません")? as usize;
-                let (c, r) = self.last_pred.get(i).cloned().context("予測の番号が範囲の外です")?;
-                let seg = Seg { reading: r.clone(), surface: c.surface.clone(), cls: c.cls, kanji: None };
+                let p = self.last_pred.get(i).cloned().context("予測の番号が範囲の外です")?;
+                // 前の部分の区切り（変換の 1 位）と、予測した語
+                let mut segs: Vec<Seg> = p
+                    .head
+                    .iter()
+                    .filter_map(|g| {
+                        let c = g.candidates.first()?;
+                        Some(Seg {
+                            reading: g.reading.clone(),
+                            surface: c.surface.clone(),
+                            cls: c.cls,
+                            kanji: kanji_of(g),
+                            rid: c.rid,
+                        })
+                    })
+                    .collect();
+                let w = &p.word;
+                segs.push(Seg { reading: p.word_reading.clone(), surface: w.surface.clone(), cls: w.cls, kanji: None, rid: w.rid });
                 self.last_pred.clear();
-                self.push(c.surface.clone(), r, vec![seg])?;
-                json!({"text": c.surface})
+                self.push(p.surface.clone(), p.reading.clone(), segs)?;
+                json!({"text": p.surface})
             }
             "confirm_text" => {
                 // 変換しないで確定する文字（ひらがなのまま・空白など）。学ばない
@@ -506,9 +520,6 @@ mod tests {
         assert_eq!(display_kana("kana"), "かな");
         assert_eq!(display_kana("n"), "n");
         assert_eq!(display_kana("kasaq"), "かさq");
-        assert_eq!(predict_prefix("kansh"), Err(()));
-        assert_eq!(predict_prefix("kansho"), Ok(Some("かんしょ".to_string())));
-        assert_eq!(predict_prefix("kaqsa"), Ok(None));
         assert_eq!(why_text("頻度 1・「<BOS>」のあと 2"), "頻度 1・文の頭 2");
     }
 }
