@@ -43,7 +43,9 @@ use crate::dictionary::SystemDictionary;
 #[cfg(feature = "sudachi")]
 use crate::text::sentences;
 use crate::text::{has_kanji, is_kanji_or_kata, last_chars, skeleton, stem, to_kata, word_key};
-use crate::user_model::{Counts as UserCounts, DocPart, PairRef, SurfCls, SurfClsRef, Typed, UserModel, BOS, MID, NUM};
+use crate::user_model::{
+    Counts as UserCounts, DocPart, PairRef, SurfCls, SurfClsRef, Typed, UserModel, BOS, CMA, MID, NUM,
+};
 use crate::zenz::{CharGpt, Zenz};
 
 pub mod predict;
@@ -120,6 +122,8 @@ pub struct Params {
     pub seg_start: f64,
     /// 2 段目：文の頭の 1 つ目の区切りでは、接尾語の項目の候補を名詞として数える（さ が大きい → 差が大きい）
     pub start_suf_noun: bool,
+    /// start_suf_noun を、読点のあと（直前の語の印が <CMA>）でも使う
+    pub comma_suf_noun: bool,
     /// 数（一・二…）のすぐあとに助数詞（匹・頭・台…）が続くつながりのコストから引く数（一｜匹 を 位置｜引き・似｜匹 より
     /// 選びやすく）。1 段目にも 2 段目の候補のコストにも効く。0 なら使わない
     pub num_ctr: i32,
@@ -281,6 +285,7 @@ impl Default for Params {
             seg_base_cap: 3.0,
             seg_start: 2000.0,
             start_suf_noun: true,
+            comma_suf_noun: true,
             num_ctr: 1000,
             num_pin: 10000.0,
             gate_w: 4.0,
@@ -464,8 +469,8 @@ struct Scorer<'a> {
     bi_w_cache: HashMap<(String, String), Option<Rc<Weighted>>>,
     /// rel_gates（はじめて使うときに計算する）
     rel: Option<Rc<Vec<f64>>>,
-    /// 文の頭から変換しているか（直前の語の印が <BOS>。1 つ目の区切りの接尾語の項目を、名詞として数える）
-    start: bool,
+    /// 接尾語が来ない所から変換しているか（文の頭・読点のあと。1 つ目の区切りの接尾語の項目を、名詞として数える）
+    no_suf: bool,
 }
 
 /// あなたの記録の回数を、文書ごとの話題の近さ g で重みづけたもの：
@@ -517,7 +522,7 @@ impl<'a> Scorer<'a> {
             uni_w_cache: HashMap::new(),
             bi_w_cache: HashMap::new(),
             rel: None,
-            start: false,
+            no_suf: false,
         }
     }
 
@@ -1384,13 +1389,13 @@ impl<'a> Scorer<'a> {
     }
 }
 
-/// 直前の語の印から、記録を引くときの印と「文の頭か」を出す（<MID> は記録では <BOS> と同じに扱う。
-/// 直前の語がわからないことは同じなので。ただし文の頭ではない）。
-fn split_prev(prev: &str) -> (&str, bool) {
-    if prev == MID {
-        (BOS, false)
-    } else {
-        (prev, prev == BOS)
+/// 直前の語の印から、記録を引くときの印と「文の頭か」「接尾語が来ないか（文の頭・読点のあと）」を出す
+/// （<MID>・<CMA> は記録では <BOS> と同じに扱う。直前の語がわからないことは同じなので。ただし文の頭ではない）。
+fn split_prev(prev: &str) -> (&str, bool, bool) {
+    match prev {
+        MID => (BOS, false, false),
+        CMA => (BOS, false, true),
+        _ => (prev, prev == BOS, prev == BOS),
     }
 }
 
@@ -1725,8 +1730,8 @@ impl<'a> Converter<'a> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
         let at_bos = prev == BOS;
-        let (prev, start) = split_prev(prev);
-        sc.start = start;
+        let (prev, start, no_suf) = split_prev(prev);
+        sc.no_suf = no_suf && (start || self.params.comma_suf_noun);
         let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
         let lm = self.active_lm();
         // 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
@@ -2178,7 +2183,7 @@ impl<'a> Converter<'a> {
         // 文の頭には接尾語は来ないが、差・町・箱 などは文頭のつながりでも接尾語の項目のほうが安く、その項目が選ばれる。
         // 接尾語のまま数えると、名詞として学んだ回数（差）が効かず、かなの さ に、長さ の さ として学んだ回数が効いてしまう。
         // 項目のコストはそのまま使う（名詞の項目にすると、町 が 街 に負けるように、辞書の安さがなくなる）
-        let suf_noun = sc.start && prev_rid == 0 && self.params.start_suf_noun;
+        let suf_noun = sc.no_suf && prev_rid == 0 && self.params.start_suf_noun;
         for e in sc.all_entries(r).iter() {
             let cls = match self.sys.cls[e.lid as usize] {
                 Cls::SUF if suf_noun => Cls::N,
@@ -2291,7 +2296,7 @@ impl<'a> Converter<'a> {
 
     /// predict と同じ並びで、候補と、その語の読みを返す（rid も入れる。選んだ語から学ぶのに使う）。
     pub fn predict_full(&self, prefix: &str, ctx: Option<&Context>, n: usize, prev: &str) -> Vec<(Candidate, String)> {
-        let (prev, _) = split_prev(prev);
+        let (prev, _, _) = split_prev(prev);
         let mut sc = Scorer::new(self, ctx);
         let plen = prefix.chars().count();
         let mut readings: BTreeSet<String> = BTreeSet::new();
@@ -2694,7 +2699,10 @@ mod tests {
         // いま：文の頭では接尾語の項目を名詞として数える。項目（右 ID）は安い接尾語のまま
         let c = first(Params::default(), "<BOS>");
         assert_eq!((c.surface.as_str(), c.cls, c.rid), ("差", Cls::N, 2));
-        // 文の途中（直前に語がある）では、接尾語のまま
+        // 読点のあとも、接尾語は来ないので名詞として数える
+        assert_eq!(first(Params::default(), "<CMA>").surface, "差");
+        assert_eq!(first(Params { comma_suf_noun: false, ..Params::default() }, "<CMA>").surface, "さ");
+        // 文の途中（直前に語・英字がある）では、接尾語のまま
         assert_eq!(first(Params::default(), "<MID>").surface, "さ");
     }
 

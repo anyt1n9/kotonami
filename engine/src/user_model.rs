@@ -40,9 +40,14 @@ use crate::text::{sentences, splitlines};
 pub const BOS: &str = "<BOS>";
 /// 数字のあと（直前の語の印）。
 pub const NUM: &str = "<NUM>";
-/// 文の途中（直前が語・閉じ括弧・読点など。直前の語の印）。記録を引くときは <BOS> と同じに扱い、
+/// 文の途中（直前が語・閉じ括弧・英字など。直前の語の印）。記録を引くときは <BOS> と同じに扱い、
 /// 文の頭でだけ効かせること（文の頭の助詞を減点する）には使わない。
 pub const MID: &str = "<MID>";
+/// 読点のあと（直前の語の印）。<MID> と同じに扱うが、接尾語が来ないことだけは文の頭と同じ
+/// （英字のあとには Python製 のように接尾語が来られるので、<MID> と分ける）。
+pub const CMA: &str = "<CMA>";
+/// 読点（このあとの印が <CMA>）。
+const COMMAS: &str = "、，,";
 /// このあとが文の頭になる文字（改行・文の終わり・開き括弧）。
 const STARTS_AFTER: &str = "。．.！？!?「『（(【［[〈《〔｛{“‘";
 
@@ -110,13 +115,14 @@ pub fn is_number(s: &str) -> bool {
 }
 
 /// カーソルの直前の文字から、直前の語の印を決める
-/// （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、それ以外は <MID>）。
+/// （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、読点なら <CMA>、それ以外は <MID>）。
 pub fn prev_marker(text_before: &str) -> &'static str {
     let t = text_before.trim_end_matches([' ', '\u{3000}']);
     match t.chars().last() {
         None => BOS,
         Some(c) if is_digit(c) => NUM,
         Some(c) if is_space(c) || STARTS_AFTER.contains(c) => BOS,
+        Some(c) if COMMAS.contains(c) => CMA,
         Some(_) => MID,
     }
 }
@@ -764,6 +770,8 @@ mod tests {
         assert_eq!(prev_marker("「"), BOS);
         assert_eq!(prev_marker("「本」"), MID);
         assert_eq!(prev_marker("Python "), MID);
+        assert_eq!(prev_marker("晴れて、"), CMA);
+        assert_eq!(prev_marker("A, "), CMA);
         assert!(is_number("1,200.5") && !is_number("") && !is_number("12a"));
     }
 

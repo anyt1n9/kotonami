@@ -38,7 +38,7 @@ from .analyze import Analyzer, has_kanji, is_kanji_or_kata, sentences, skeleton,
 from .base import BaseModel
 from .charlm import BOS as LM_BOS, EOS as LM_EOS, CharLm
 from .dictionary import SystemDictionary
-from .user_model import BOS, MID, NUM, TYPED_NEW, UserModel
+from .user_model import BOS, CMA, MID, NUM, TYPED_NEW, UserModel
 
 CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
 LN_10 = math.log(10)
@@ -69,6 +69,7 @@ class Params:
     seg_base_cap: float = 3.0  # 1 段目の組：対数比の上限（下限はその負）
     seg_start: float = 2000.0  # 1 段目：文の頭で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
     start_suf_noun: bool = True  # 2 段目：文の頭の 1 つ目の区切りでは、接尾語の項目の候補を名詞として数える（さ が大きい → 差が大きい）
+    comma_suf_noun: bool = True  # start_suf_noun を、読点のあと（直前の語の印が <CMA>）でも使う
     num_ctr: int = 1000        # 数のすぐあとに助数詞が続くつながりのコストから引く数（1 段目と 2 段目の候補のコスト）。0 なら使わない
     num_pin: float = 10000.0   # 2 段目：次の区切りが助数詞になれるとき、数の候補の値から引く数（_lift_numbers）。0 なら使わない
     gate_w: float = 4.0        # 話題の近さ：文脈があなたの記録に近いほど学習を強く効かせる（ロジスティック関数の傾き）。0 なら使わない
@@ -206,7 +207,7 @@ class _Scorer:
         base_topic = bool(self.p.w_base_topic) and self.base is not None and self.base.units > 0
         self.ctx = ctx if (ctx and self.p.use_context and (conv.user or base_topic)) else None
         self.local: list[str] = []  # 同じ読みの中のほかの区切りの語の芯（話題だけに使う）
-        self.start = False  # 文の頭から変換しているか（1 つ目の区切りの接尾語の項目を、名詞として数える）
+        self.no_suf = False  # 接尾語が来ない所（文の頭・読点のあと）から変換しているか（1 つ目の区切りの接尾語の項目を、名詞として数える）
         # 次の区切り（1 回目に選んだ表記）：(読み, 表記, 分類)。その次の区切りの (読み, 表記) も（次が助詞のときに使う）
         self.next: Optional[tuple] = None
         self.next2: Optional[tuple] = None
@@ -841,10 +842,14 @@ def top_cls(recs, surface: str) -> Optional[str]:
     return best[0] if best else None
 
 
-def split_prev(prev: str) -> tuple[str, bool]:
-    """直前の語の印から、記録を引くときの印と「文の頭か」を出す（<MID> は記録では <BOS> と同じに扱う。
-    直前の語がわからないことは同じなので。ただし文の頭ではない）。"""
-    return (BOS, False) if prev == MID else (prev, prev == BOS)
+def split_prev(prev: str) -> tuple[str, bool, bool]:
+    """直前の語の印から、記録を引くときの印と「文の頭か」「接尾語が来ないか（文の頭・読点のあと）」を出す
+    （<MID>・<CMA> は記録では <BOS> と同じに扱う。engine.rs の split_prev）。"""
+    if prev == MID:
+        return BOS, False, False
+    if prev == CMA:
+        return BOS, False, True
+    return prev, prev == BOS, prev == BOS
 
 
 class _SegLm:
@@ -962,8 +967,8 @@ class Converter:
         """prev：直前の語の印（user_model.prev_marker。文の頭なら <BOS>、数字のあとなら <NUM>、文の途中なら <MID>）。"""
         sc = _Scorer(self, ctx)
         at_bos = prev == BOS
-        prev, start = split_prev(prev)
-        sc.start = start
+        prev, start, no_suf = split_prev(prev)
+        sc.no_suf = no_suf and (start or self.params.comma_suf_noun)
         path, rd, lid = self._segment(sc, reading, prev, start)
         lm = self._active_lm()
         # 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
@@ -1100,7 +1105,7 @@ class Converter:
         scored: dict[str, tuple] = {}
         # 文の頭の 1 つ目の区切り（直前が文頭の 0 番）では、接尾語の項目の候補を名詞として数える（start_suf_noun）。
         # 項目のコストはそのまま使う（engine.rs の candidates）
-        suf_noun = sc.start and prev_rid == 0 and self.params.start_suf_noun
+        suf_noun = sc.no_suf and prev_rid == 0 and self.params.start_suf_noun
         for s, l_, r_, c_ in sc.all_entries(r):
             k = self.sys.cls[l_]
             if suf_noun and k == 'SUF':
@@ -1169,7 +1174,7 @@ class Converter:
         同じ読みの中の順番は変換と同じ並べ直し（頻度・直前の語・話題・繰り返し）。
         読みをまたいで比べるときは、辞書のコストに、よく打つ語・文脈に合う語の分をそのまま足す。
         """
-        prev, _ = split_prev(prev)
+        prev, _, _ = split_prev(prev)
         sc = _Scorer(self, ctx)
         readings = set()
         if len(prefix) >= 2:

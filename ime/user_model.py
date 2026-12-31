@@ -25,8 +25,11 @@ from .analyze import Analyzer, has_kanji, is_hiragana, sentences, stem, word_key
 
 BOS = '<BOS>'
 NUM = '<NUM>'
-# 文の途中（直前が語・閉じ括弧・読点など）。記録を引くときは <BOS> と同じに扱い、文の頭でだけ効かせることには使わない
+# 文の途中（直前が語・閉じ括弧・英字など）。記録を引くときは <BOS> と同じに扱い、文の頭でだけ効かせることには使わない
 MID = '<MID>'
+# 読点のあと。<MID> と同じに扱うが、接尾語が来ないことだけは文の頭と同じ（英字のあとには Python製 のように接尾語が来られる）
+CMA = '<CMA>'
+COMMAS = '、，,'  # 読点（このあとの印が <CMA>）
 TYPED_DOC = '打った文章'  # 打ちながら学んだものを入れる文書の名前（2 つ目からは「打った文章 2」のように番号をつける）
 TYPED_NEW = 'new'  # route_typed：新しい「打った文章」を作る
 EARLIER_DOC = '前の記録'  # 文書を分ける前に学んでいたものを入れる文書の名前
@@ -48,13 +51,15 @@ def is_number(s: str) -> bool:
 
 def prev_marker(text_before: str) -> str:
     """カーソルの直前の文字から、直前の語の印を決める
-    （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、それ以外は <MID>）。"""
+    （何もない・改行・文の終わり・開き括弧なら <BOS>、数字なら <NUM>、読点なら <CMA>、それ以外は <MID>）。"""
     t = text_before.rstrip(' 　')
     if not t:
         return BOS
     if t[-1].isdigit():
         return NUM
-    return BOS if t[-1].isspace() or t[-1] in STARTS_AFTER else MID
+    if t[-1].isspace() or t[-1] in STARTS_AFTER:
+        return BOS
+    return CMA if t[-1] in COMMAS else MID
 
 
 def notation_of(t):
