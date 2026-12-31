@@ -138,8 +138,10 @@ pub struct Params {
     /// 文書ごとの記録（2 つ以上の文書から学んだとき）を、文書ごとの話題の近さで重みづけて使う。
     /// false なら、学んだもの全体で 1 つの近さを使う
     pub docs: bool,
-    /// 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体の P(語) にどれだけ寄せるか（段落の数で。gate_mu と同じ形）
+    /// 文書ごとの話題の近さ：文書の P(語) を、一般の文章（gate_doc_base でなければ学んだもの全体）の P(語) にどれだけ寄せるか（段落の数で）
     pub gate_doc_mu: f64,
+    /// 文書ごとの話題の近さ：文書の P(語) を、全体ではなく一般の文章の P(語) に寄せる（寄せる強さは gate_doc_mu）
+    pub gate_doc_base: bool,
     /// 打ちながら学ぶものを、話題ごとの「打った文章」に振り分ける（route_typed）。false なら 1 つの「打った文章」に入れる
     pub typed_split: bool,
     /// 振り分け：いちばん近い「打った文章」の近さがこれより小さければ、新しい「打った文章」を作る
@@ -284,7 +286,8 @@ impl Default for Params {
             gate_base: 0.5,
             gate_style: false,
             docs: true,
-            gate_doc_mu: 50.0,
+            gate_doc_mu: 15.0,
+            gate_doc_base: true,
             typed_split: true,
             typed_new: 0.5,
             typed_max: 8,
@@ -522,12 +525,19 @@ impl<'a> Scorer<'a> {
         if let Some(g) = &self.gates {
             return g.clone();
         }
-        // 文書の P(語) は、学んだもの全体の P(語) に寄せる（段落の少ない文書は、全体と同じ近さになる）
+        // 文書の P(語) は、一般の文章の P(語) に寄せる（gate_doc_base でなければ、学んだもの全体の P(語) に。
+        // そのときは段落の少ない文書が全体と同じ近さになり、全体に入っている話題の違う文書まで近く見える）
         let g: Vec<f64> = match self.model {
             Some(u) => u
                 .docs
                 .iter()
-                .map(|d| self.gate_of(&d.m.key_count, d.m.n_units, Some((&u.key_count, u.n_units))))
+                .map(|d| {
+                    if self.p.gate_doc_base {
+                        self.gate_with(&d.m.key_count, d.m.n_units, None, self.p.gate_doc_mu)
+                    } else {
+                        self.gate_of(&d.m.key_count, d.m.n_units, Some((&u.key_count, u.n_units)))
+                    }
+                })
                 .collect(),
             None => Vec::new(),
         };

@@ -76,7 +76,8 @@ class Params:
     gate_base: float = 0.5     # 話題の近さ：強さがこれより小さければ、あなたの記録がある所でも基礎の記録を使う
     gate_style: bool = False   # 話題の近さを、表記（かなか漢字か）の記録にも掛ける
     docs: bool = True          # 文書ごとの記録（2 つ以上の文書から学んだとき）を、文書ごとの話題の近さで重みづけて使う
-    gate_doc_mu: float = 50.0  # 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体の P(語) にどれだけ寄せるか
+    gate_doc_mu: float = 15.0  # 文書ごとの話題の近さ：文書の P(語) を、一般の文章（か学んだもの全体）の P(語) にどれだけ寄せるか
+    gate_doc_base: bool = True  # 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体ではなく一般の文章の P(語) に寄せる
     typed_split: bool = True   # 打ちながら学ぶものを、話題ごとの「打った文章」に振り分ける（Converter.route_typed）
     typed_new: float = 0.5     # 振り分け：いちばん近い「打った文章」の近さがこれより小さければ、新しい「打った文章」を作る
     typed_max: int = 8         # 振り分け：「打った文章」をいくつまで作るか
@@ -259,11 +260,16 @@ class _Scorer:
         return self.p.docs and self.user is not None and len(self.user.docs) >= 2
 
     def doc_gates(self) -> list[float]:
-        """文書ごとの話題の近さ（文書の P(語) は、学んだもの全体の P(語) に寄せる）。"""
+        """文書ごとの話題の近さ（文書の P(語) は、一般の文章の P(語) に寄せる。gate_doc_base でなければ、学んだもの全体の
+        P(語) に寄せる）。"""
         if self._gates is None:
             u = self.c.user
-            self._gates = ([self._gate_of(m.key_count, m.n_units, (u.key_count, u.n_units)) for _, m in u.docs]
-                           if u is not None else [])
+            if u is None:
+                self._gates = []
+            elif self.p.gate_doc_base:
+                self._gates = [self._gate_with(m.key_count, m.n_units, None, self.p.gate_doc_mu) for _, m in u.docs]
+            else:
+                self._gates = [self._gate_of(m.key_count, m.n_units, (u.key_count, u.n_units)) for _, m in u.docs]
         return self._gates
 
     def rel_gates(self) -> Optional[list[float]]:
