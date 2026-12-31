@@ -533,6 +533,10 @@ impl State {
                 self.forget_para_learning();
                 json!({"stats": self.user.stats()})
             }
+            "words" => {
+                let limit = cmd["limit"].as_u64().unwrap_or(100) as usize;
+                json!({"words": self.user.learned_words(s("query"), limit)})
+            }
             "stats" => json!({
                 "stats": self.user.stats(), "dirty": self.dirty, "para": self.para.len(),
                 "text_undo": self.text_snap.is_some()

@@ -35,6 +35,7 @@ const HELP: &str = "\
   =2             2 番目の予測で確定する
   :段落          新しい段落にする（文脈を消す）
   :文            この段落で確定した文章を見る
+  :覚えた語      覚えた語を、使った回数の多い順に 30 個（:覚えた語 かんしょう のように、表記か読みで探せる）
   :忘れる 表記   覚えたその語の記録を消す（例 :忘れる 観賞）
   :文書          学んだ文書（ファイルごと・打った文章は話題ごと）と、いまの段落の文脈がそれぞれにどれだけ近いか
   :保存          学習を保存する（--model をつけたときだけ）
@@ -431,6 +432,15 @@ fn main() -> Result<()> {
                     println!("  （新しい段落）");
                 }
                 "文書" | "docs" => s.show_docs(),
+                "覚えた語" | "words" => {
+                    let ws = s.user.learned_words(arg, 30);
+                    if ws.is_empty() {
+                        println!("  覚えた語はありません");
+                    }
+                    for w in ws {
+                        println!("  {}（{}）  {} 回", w.surface, w.readings.join("・"), w.count);
+                    }
+                }
                 "忘れる" | "forget" if !arg.is_empty() => {
                     let n = s.user.forget(arg);
                     println!("  「{arg}」の記録を {n} 回分消しました");

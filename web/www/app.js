@@ -504,7 +504,32 @@ $('bForget').addEventListener('click', () => {
   say(`「${w}」の記録を ${n} 回分消しました`);
   $('forgetWord').value = '';
   stats();
+  if ($('wordsBox').open) showWords();
 });
+
+// 覚えた語の一覧（よく使った順、または表記か読みで探す）。行ごとに忘れさせられる
+const WORDS_MAX = 100;
+function showWords() {
+  if (!ready) return;
+  const q = $('wordsQuery').value.trim();
+  const ws = call({ cmd: 'words', query: q, limit: WORDS_MAX }).words;
+  $('wordsList').innerHTML = ws.map((w, i) =>
+    `<li><span class="w">${esc(w['表記'])}<small>${esc(w['読み'].join('・'))}</small></span>` +
+    `<span class="n">${Number(w['回数']).toLocaleString('ja-JP')} 回</span>` +
+    `<button data-i="${i}" aria-label="「${esc(w['表記'])}」を忘れる">忘れる</button></li>`).join('');
+  $('wordsList').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    const w = ws[Number(b.dataset.i)]['表記'];
+    const n = call({ cmd: 'forget', surface: w }).removed;
+    say(`「${w}」の記録を ${n} 回分消しました`);
+    stats();
+    showWords();
+  }));
+  $('wordsNote').textContent = ws.length === 0 ? (q ? `「${q}」を含む覚えた語はありません` : 'まだ覚えた語はありません')
+    : ws.length === WORDS_MAX ? `多く使った順に ${WORDS_MAX} 語まで出しています。ほかの語は探してください` : '';
+}
+$('wordsBox').addEventListener('toggle', () => { if ($('wordsBox').open) showWords(); });
+$('bWords').addEventListener('click', showWords);
+$('wordsQuery').addEventListener('keydown', e => { if (e.key === 'Enter') showWords(); });
 
 let downloads = null;
 window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(() => {});

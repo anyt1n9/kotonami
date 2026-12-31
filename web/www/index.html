@@ -78,6 +78,14 @@ label.sw input{width:20px;height:20px;flex:none;accent-color:var(--ai)}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .row input[type=text]{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);flex:1 1 140px}
 .note{font-size:14px;color:var(--sub);margin:8px 0 0}
+details.words{margin-top:10px}
+details.words summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--ai)}
+details.words summary:focus-visible{outline:3px solid var(--shu);outline-offset:2px}
+#wordsList{list-style:none;margin:6px 0 0;padding:0;max-height:320px;overflow:auto;border-top:1px solid var(--line)}
+#wordsList li{display:flex;align-items:center;gap:10px;padding:4px 0;border-bottom:1px solid var(--line)}
+#wordsList .w{flex:1 1 auto;min-width:0}
+#wordsList .w small{color:var(--sub);margin-left:6px}
+#wordsList .n{color:var(--sub);font-size:14px;font-variant-numeric:tabular-nums}
 textarea{display:block;width:100%;min-height:110px;font:inherit;font-size:16px;line-height:1.6;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);resize:vertical}
 textarea:focus-visible{outline:3px solid var(--shu);outline-offset:2px}
 @media(max-width:600px){
@@ -143,6 +151,12 @@ footer .wrap{padding-block:16px 28px}
       <label class="sw"><input type="checkbox" id="optBase" checked> 基礎の記録（多くの人の書き方）を使う</label>
       <label class="sw"><input type="checkbox" id="optZenz" checked> zenz で文全体を選び直す<span id="zenzState" class="note"></span></label>
       <div class="row"><input type="text" id="forgetWord" placeholder="忘れさせる語（例 観賞）" aria-label="忘れさせる語"><button id="bForget">忘れる</button></div>
+      <details class="words" id="wordsBox">
+        <summary>覚えた語を見る</summary>
+        <div class="row"><input type="text" id="wordsQuery" placeholder="表記か読みで探す（空なら、よく使った順）" aria-label="覚えた語を探す"><button id="bWords">探す</button></div>
+        <ul id="wordsList" aria-label="覚えた語"></ul>
+        <p class="note" id="wordsNote"></p>
+      </details>
       <div class="row">
         <button id="bExport">学習を書き出す</button>
         <label class="file">学習を読み込む<input type="file" id="importFile" accept=".json,application/json"></label>

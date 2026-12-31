@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::analyze::{Analyzer, Unit};
 use crate::analyze::{Cls, Token};
 use crate::dictionary::SystemDictionary;
-use crate::text::{has_kanji, is_digit, is_hiragana, is_space, stem, typing_reading, word_key};
+use crate::text::{has_kanji, is_digit, is_hiragana, is_ja, is_space, stem, typing_reading, word_key};
 #[cfg(feature = "sudachi")]
 use crate::text::{sentences, splitlines};
 
@@ -203,6 +203,17 @@ pub struct Stats {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// 覚えた語（learned_words）：表記、その読み（多く使った順）、使った回数。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LearnedWord {
+    #[serde(rename = "表記")]
+    pub surface: String,
+    #[serde(rename = "読み")]
+    pub readings: Vec<String>,
+    #[serde(rename = "回数")]
+    pub count: u64,
 }
 
 fn bump(c: &mut Counts, surface: &str, cls: Cls) {
@@ -643,6 +654,35 @@ impl UserModel {
         n
     }
 
+    /// 覚えた語を、使った回数の多い順に limit 個まで（同じ回数なら表記の順）。助詞・助動詞と、かな・漢字のない語
+    /// （記号・数字）は入れない。query があれば、表記か読みにそれを含む語だけ（忘れさせる語を探す画面に使う）。
+    pub fn learned_words(&self, query: &str, limit: usize) -> Vec<LearnedWord> {
+        let query = query.trim();
+        let mut by: IndexMap<&str, (u64, IndexMap<&str, u64>)> = IndexMap::new();
+        for (r, c) in &self.uni {
+            for (k, &n) in c {
+                if matches!(k.1, Cls::P | Cls::AUX) || !k.0.chars().any(is_ja) {
+                    continue;
+                }
+                let e = by.entry(k.0.as_str()).or_default();
+                e.0 += n as u64;
+                *e.1.entry(r.as_str()).or_default() += n as u64;
+            }
+        }
+        let mut out: Vec<LearnedWord> = by
+            .into_iter()
+            .filter(|(s, (_, rs))| query.is_empty() || s.contains(query) || rs.keys().any(|r| r.contains(query)))
+            .map(|(s, (n, rs))| {
+                let mut rs: Vec<(&str, u64)> = rs.into_iter().collect();
+                rs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                LearnedWord { surface: s.to_string(), readings: rs.into_iter().map(|x| x.0.to_string()).collect(), count: n }
+            })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then(a.surface.cmp(&b.surface)));
+        out.truncate(limit);
+        out
+    }
+
     // ---- 保存 ---------------------------------------------------------
 
     pub fn stats(&self) -> Stats {
@@ -789,6 +829,29 @@ mod tests {
         assert!(m.bi.is_empty());
         assert!(!m.key_count.contains_key("観賞"));
         assert!(!m.cooc["熱帯魚"].contains_key("観賞"));
+    }
+
+    #[test]
+    fn learned_words_list() {
+        let mut m = UserModel::new();
+        for _ in 0..3 {
+            bump(entry(&mut m.uni, "かんしょう"), "観賞", Cls::N);
+        }
+        bump(entry(&mut m.uni, "かんしょうぎょ"), "観賞", Cls::N); // 別の読みでも同じ表記なら足す
+        bump(entry(&mut m.uni, "かんしょう"), "鑑賞", Cls::N);
+        bump(entry(&mut m.uni, "すべて"), "すべて", Cls::N);
+        bump(entry(&mut m.uni, "すべて"), "すべて", Cls::N);
+        bump(entry(&mut m.uni, "を"), "を", Cls::P); // 助詞は入れない
+        bump(entry(&mut m.uni, "<NUM>"), "12", Cls::N); // かな・漢字のない語も入れない
+        let all = m.learned_words("", 10);
+        let names: Vec<(&str, u64)> = all.iter().map(|w| (w.surface.as_str(), w.count)).collect();
+        assert_eq!(names, [("観賞", 4), ("すべて", 2), ("鑑賞", 1)]);
+        assert_eq!(all[0].readings, ["かんしょう", "かんしょうぎょ"]);
+        // 表記か読みで探す。数を切る
+        let q: Vec<String> = m.learned_words("かんしょう", 10).into_iter().map(|w| w.surface).collect();
+        assert_eq!(q, ["観賞", "鑑賞"]);
+        assert_eq!(m.learned_words("鑑", 10).len(), 1);
+        assert_eq!(m.learned_words("", 1).len(), 1);
     }
 
     #[test]
