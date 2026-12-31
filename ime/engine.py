@@ -131,6 +131,8 @@ class Params:
     zenz_gen_take: int = 1
     zenz_gen_change: float = 5.0
     zenz_gen_user: float = 4.0
+    conv_gpt_w: float = 1.0
+    conv_gpt_ctx: int = 100
     # 次の語の予測（左の文章と、h のような打ちかけのローマ字からも出す。engine/src/engine/predict.rs）も Rust 版と
     # ブラウザ版だけ。同じく名前だけ置く（Python の試作の predict は、Rust 版の predict と同じ、前からの予測変換）
     pred_lm_w: float = 1.0

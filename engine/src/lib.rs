@@ -70,7 +70,7 @@ pub fn open_zenz(dir: &Path, use_zenz: bool) -> anyhow::Result<Option<zenz::Zenz
     Ok(Some(z))
 }
 
-/// 次の語の予測に使う文字の GPT-2 の置き場所（scripts/get_chargpt.sh が置く）。
+/// 次の語の予測と、zenz で選ぶときの文の点に使う文字の GPT-2 の置き場所（scripts/get_chargpt.sh が置く）。
 pub fn chargpt_dir(data: &Path) -> PathBuf {
     data.join("chargpt")
 }

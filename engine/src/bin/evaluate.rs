@@ -13,6 +13,8 @@
 //! 文字の言語モデル（文全体を選び直す）は data/base/charlm.bin があれば使う（--lm で別のファイル、--no-lm で使わない）。
 //! zenz（文の候補に点をつける）は data/zenz/ にあれば使う（--zenz で別の置き場所、--no-zenz で使わない。
 //! --zenz-threads で計算に使うスレッドの数。取ってくるのは scripts/get_zenz.sh）。
+//! zenz を使うときは、文字の GPT-2（文の候補に、左の文章からの続きやすさで点を足す）も data/chargpt/ にあれば使う
+//! （--gpt で別の置き場所、--no-gpt で使わない。取ってくるのは scripts/get_chargpt.sh）。
 //! 一部の条件だけ測るときは --conds AC など（既定は ABCD）。
 //! --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）。
 //! --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）。
@@ -36,7 +38,10 @@ use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::reverse::Reader;
 use kotonami_engine::text::{last_chars, splitlines, strip};
 use kotonami_engine::user_model::{doc_name, UserModel};
-use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
+use kotonami_engine::{
+    base_file, chargpt_dir, charlm_file, data_dir, mozc_dir, open_chargpt, open_charlm, open_zenz, sudachi_dic,
+    zenz_dir,
+};
 
 struct Args {
     train: Vec<PathBuf>,
@@ -51,6 +56,8 @@ struct Args {
     zenz: Option<PathBuf>,
     no_zenz: bool,
     zenz_threads: Option<usize>,
+    gpt: Option<PathBuf>,
+    no_gpt: bool,
     conds: String,
     docs: bool,
     whole: bool,
@@ -66,6 +73,7 @@ fn parse_args() -> Result<Args> {
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
     let (mut reverse, mut variants, mut lm, mut no_lm) = (false, false, None, false);
     let (mut zenz, mut no_zenz, mut zenz_threads, mut typed) = (None, false, None, false);
+    let (mut gpt, mut no_gpt) = (None, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -88,6 +96,8 @@ fn parse_args() -> Result<Args> {
             "--no-lm" => no_lm = true,
             "--zenz" => zenz = Some(PathBuf::from(it.next().context("--zenz のあとに置き場所がありません")?)),
             "--no-zenz" => no_zenz = true,
+            "--gpt" => gpt = Some(PathBuf::from(it.next().context("--gpt のあとに置き場所がありません")?)),
+            "--no-gpt" => no_gpt = true,
             "--zenz-threads" => {
                 zenz_threads = Some(
                     it.next()
@@ -119,6 +129,8 @@ fn parse_args() -> Result<Args> {
         zenz,
         no_zenz,
         zenz_threads,
+        gpt,
+        no_gpt,
         conds,
         docs,
         whole,
@@ -214,6 +226,17 @@ fn main() -> Result<()> {
         (Some(z), Some(n)) => z.set_threads(n),
         _ => {}
     }
+    // 文字の GPT-2 は zenz で選ぶときだけ使う（zenz がなければ読まない）
+    let gpt_path = args.gpt.clone().unwrap_or_else(|| chargpt_dir(&data));
+    if args.gpt.is_some() && !gpt_path.join("model.safetensors").exists() {
+        bail!("{} に文字の GPT-2 の重みがありません", gpt_path.display());
+    }
+    let mut gpt = open_chargpt(&gpt_path, zenz.is_some() && !args.no_gpt)?;
+    match (&mut gpt, args.zenz_threads) {
+        (None, _) if zenz.is_some() => eprintln!("文字の GPT-2：使わない"),
+        (Some(g), Some(n)) => g.set_threads(n),
+        _ => {}
+    }
     let index = args.reverse.then(|| sysdict.surface_index());
     let reader = index.as_ref().map(|i| Reader::new(&sysdict, i, base.as_ref()));
     let extra: serde_json::Value = serde_json::from_str(&args.params).context("--params の JSON が読めません")?;
@@ -277,6 +300,7 @@ fn main() -> Result<()> {
             base.as_ref(),
             lm.as_ref(),
             zenz.as_ref(),
+            gpt.as_ref(),
             u,
             &test,
             &with(kv)?,

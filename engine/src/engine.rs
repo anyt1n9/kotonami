@@ -23,6 +23,7 @@
 //!   同じように選び、辞書のコストの差を引いて比べる（区切り方の選び直し。resel_alts）。
 //!   zenz（zenz.rs。かな漢字変換用に学習された小さな GPT-2）があれば、残った組み合わせの上位に
 //!   log P(文 | 読み, 左の文脈) を足して選び直す（choose_zenz。Rust 版とブラウザ版だけ）。
+//!   文字の GPT-2（with_gpt）もあれば、左の文章に続く文としての log P も足す（Rust 版だけ）。
 //!
 //! Python の試作（ime/engine.py）と同じ計算を同じ順で行うので、結果も同じになる
 //! （予測変換で点が同じ候補の順だけは違うことがある。Python は読みの集合の順が実行ごとに変わる）。
@@ -236,6 +237,10 @@ pub struct Params {
     pub resel_margin: f64,
     pub resel_w: f64,
     pub resel_user: f64,
+    /// zenz で選ぶとき、文字の GPT-2（with_gpt。あれば）の log P(文 | <s> 左の文章の最後の conv_gpt_ctx 字) に
+    /// 掛けて足す強さ。0 なら使わない
+    pub conv_gpt_w: f64,
+    pub conv_gpt_ctx: usize,
     /// 次の語の予測（predict.rs）：文字の言語モデルの確率（自然対数）に掛ける強さ
     pub pred_lm_w: f64,
     /// 次の語の予測：辞書のコスト / temp に掛ける強さ
@@ -347,6 +352,8 @@ impl Default for Params {
             resel_margin: 3000.0,
             resel_w: 1.0,
             resel_user: 2.0,
+            conv_gpt_w: 1.0,
+            conv_gpt_ctx: 100,
             pred_lm_w: 1.0,
             pred_cost_w: 0.25,
             pred_conn_w: 0.5,
@@ -1941,6 +1948,8 @@ impl<'a> Converter<'a> {
     /// 違うところ（n_changes）1 つごとに zenz_gen_change を引き、いちばんの組み合わせの、あなたの記録にある
     /// 書き方の区切りを変えるなら 1 つごとに zenz_gen_user を引いたもの（書かせた文が組み合わせの下のほうに
     /// あれば、その組み合わせの値を使う）。文脈がなければ（ctx が None）、左の文脈なしで聞く。
+    /// 文字の GPT-2（with_gpt）があれば、さらに log P(文 | <s> 左の文章 conv_gpt_ctx 字) × conv_gpt_w も足す
+    /// （zenz は読みに合うか、文字の GPT-2 は左の文章に続く文として自然か。同音の語の意味の取り違えに効く）。
     #[allow(clippy::too_many_arguments)]
     fn choose_zenz(
         &self,
@@ -2024,10 +2033,16 @@ impl<'a> Converter<'a> {
         }
         let texts: Vec<String> = opts.iter().map(|o| o.2.clone()).collect();
         let zs = z.score(sent.reading, left, &texts);
+        let gs = match self.gpt {
+            Some(g) if p.conv_gpt_w != 0.0 => {
+                g.score(ctx.map(|c| last_chars(&c.text, p.conv_gpt_ctx)).unwrap_or(""), &texts)
+            }
+            _ => vec![0.0; texts.len()],
+        };
         let mut best = 0;
         let mut bv = f64::NEG_INFINITY;
-        for (i, (o, zv)) in opts.iter().zip(&zs).enumerate() {
-            let x = o.0 + p.zenz_w * zv;
+        for (i, ((o, zv), gv)) in opts.iter().zip(&zs).zip(&gs).enumerate() {
+            let x = o.0 + p.zenz_w * zv + p.conv_gpt_w * gv;
             if x > bv {
                 bv = x;
                 best = i;

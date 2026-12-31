@@ -14,10 +14,10 @@
 | `engine/src/user_model.rs` | あなたの書き方を覚える（頻度・直前の語・かなと漢字の書き分け・話題・自分の辞書）。保存・消す |
 | `engine/src/base.rs` | 基礎の記録（一般の文章から学んだ、多くの人の書き方と、同じ段落に一緒に出やすい語）を読む・書く |
 | `engine/src/charlm.rs` | 文字の言語モデル（4 文字までの並びの確率。一般の文章から作り、変換の最後に文全体を選び直すのに使う）を作る・読む |
-| `engine/src/zenz.rs` | zenz（かな漢字変換用に公開されている小さな GPT-2。読みと前の文章から、文の候補がどれだけ合うかに点をつけ、読みから文を書く）と、文字の GPT-2（ku-nlp/gpt2-medium-japanese-char。次の語の予測で、左の文章に続く語に点をつける）を読んで計算する。Rust 版とブラウザ版だけ（文字の GPT-2 は Rust 版だけ） |
+| `engine/src/zenz.rs` | zenz（かな漢字変換用に公開されている小さな GPT-2。読みと前の文章から、文の候補がどれだけ合うかに点をつけ、読みから文を書く）と、文字の GPT-2（ku-nlp/gpt2-medium-japanese-char。次の語の予測で、左の文章に続く語に点をつけ、zenz で選ぶときは、文の候補が左の文章に続く文として自然かに点をつける）を読んで計算する。Rust 版とブラウザ版だけ（文字の GPT-2 は Rust 版だけ） |
 | `engine/src/corpus.rs` | 基礎の記録と文字の言語モデルを作る元の文章（テキストか Wiki-40B の TFRecord）を読む |
 | `engine/src/embed.rs` | 語のベクトル（同じ段落によく一緒に出る語どうしを近くに置いた、語ごとの短いベクトル）を、基礎を作るときに計算する |
-| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し（文字の言語モデル、そのあと zenz。近くの別の区切り方とも比べる））と、前からの予測変換（2 字から。Python 版と同じ） |
+| `engine/src/engine.rs` | 変換（1 段目：区切り方、2 段目：候補の並べ直し、3 段目：文全体の選び直し（文字の言語モデル、そのあと zenz と文字の GPT-2。近くの別の区切り方とも比べる））と、前からの予測変換（2 字から。Python 版と同じ） |
 | `engine/src/engine/predict.rs` | 次の語の予測：左の文章と、打ちかけの読み（最後のローマ字 1 字でもよい：`h`）から、続く語を出す。文字の言語モデルと、あれば文字の GPT-2 で選ぶ。Rust 版とブラウザ版だけ |
 | `engine/src/reverse.rs` | 辞書を表記から引いて、文章を語・読み・品詞に分ける（形態素解析の代わり。ブラウザ版が自分の文章から学ぶときに使う） |
 | `engine/src/eval.rs` | 精度を測る |
@@ -42,7 +42,7 @@
 scripts/fetch_data.sh                 # 辞書を data/ に取ってくる（Mozc 約 60MB・SudachiDict 約 200MB）
 scripts/build_base.sh                 # 基礎の記録と文字の言語モデルを作る（なくても動く。約 1.4GB を取ってきて約 16 分・メモリ約 8GB。作ったら元の文章は消す）
 scripts/get_zenz.sh                   # zenz を data/zenz/ に取ってくる（なくても動く。medium、約 620MB。small をつけると約 180MB で速い）
-scripts/get_chargpt.sh                # 次の語の予測に使う文字の GPT-2 を data/chargpt/ に取ってくる（なくても動く。約 1.3GB）
+scripts/get_chargpt.sh                # 次の語の予測と変換の選び直しに使う文字の GPT-2 を data/chargpt/ に取ってくる（なくても動く。約 1.3GB）
 cargo build --release
 ./target/release/kotonami-try --learn 自分の文章のフォルダ   # 試し打ち（下）
 ./target/release/kotonami-demo
@@ -61,6 +61,10 @@ zenz `data/zenz/` があれば、`kotonami-try`・`kotonami-eval` は文全体�
 zenz に読みから書かせた文（区切り方が違ってもよい）に、読みと前の文章から点をつけて選び直す。8 字より短い読みでは使わない。
 `--no-zenz` で使わない。`--params '{"zenz_gen": 0}'` で文を書かせない。`kotonami-eval --zenz 置き場所` で別のもの、
 `--zenz-threads 数` で計算に使うスレッドの数（既定は 4 まで）。`kotonami-tune` と、Python 版と同じ出力の `kotonami-demo` は使わない。
+文字の GPT-2 `data/chargpt/` もあれば、zenz で選ぶときに、候補の文が左の文章（最後の 100 字）に続く文として自然かの点も足す
+（意味で決まる同音の語に効く。機会・機械、期間・機関。調整用の組で完全一致が 0.4〜3.4 ポイント上がり、変換は 1.35〜1.4 倍かかる。
+`kotonami-try` は `--no-gpt`、`kotonami-eval` は `--no-gpt` で使わない、`--gpt 置き場所` で別のもの。`--params '{"conv_gpt_w": 0}'` でも使わない。
+DESIGN.md の「大きい公開の言語モデルで、文の候補に点をつける」。もっと大きい公開のモデル（18 億パラメータまで）も試したが、精度はほとんど変わらなかった）。
 medium では 1 文に 2.5 秒ほど余計にかかり（説明文で測った平均。長い文ほどかかる。small なら 0.85 秒）、メモリはいちばん多いときで約 1.6GB（small は約 700MB）。Python の試作にはない。DESIGN.md の「zenz で、文全体の候補を選び直す」
 「zenz に文を書かせて、候補にない文も拾う」「PC 版の zenz を medium にする」）。
 基礎の記録 `data/base/base.tsv` があれば、どの道具も使う（`kotonami-eval`・`kotonami-tune` は `--no-base` で使わない。
@@ -289,7 +293,7 @@ scripts/fetch_data.sh          # 初回の読み込みで data/mozc に写し（
 | Tatoeba の日本語の文（基礎の記録と文字の言語モデルの元。公式の書き出し `jpn_sentences_detailed.tsv.bz2` を `scripts/build_base.sh` で取ってきて、作ったら消す） | CC BY 2.0 FR（作者は各文の投稿者）。投稿者と使った文の数を `data/base/TATOEBA-CONTRIBUTORS.tsv` に、取った日と sha256 を `SOURCE.txt` に残す。作者の表示を残せば、CC BY-SA 3.0 の基礎の記録に入れられる |
 | Mozilla Common Voice の日本語の読み上げ用の文（基礎の記録と文字の言語モデルの元。GitHub の `common-voice/common-voice` の `server/data/ja/` を版と sha256 を決めて取ってきて、作ったら消す） | CC0 1.0（パブリックドメイン）。出典と版を `SOURCE.txt` に残す |
 | zenz-v2.5-medium・small・xsmall（作者 Keita Miwa さん。`scripts/get_zenz.sh` で Hugging Face から版を決めて取ってくる。リポジトリには入れない） | CC BY-SA 4.0。medium は ku-nlp/gpt2-medium-japanese-char、small は ku-nlp/gpt2-small-japanese-char（どちらも CC BY-SA 4.0）をもとにしたもの。学習に使われた文章は Wikipedia 日本語版（CC BY-SA 4.0）と llm-jp-corpus v3 の Common Crawl に由来する部分（ODC-BY と Common Crawl の利用規約）。kotonami は重みを変えずに使う。出典を `data/zenz/SOURCE.txt` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
-| 文字の GPT-2：ku-nlp/gpt2-medium-japanese-char（作者 京都大学 言語メディア研究室。次の語の予測に使う。`scripts/get_chargpt.sh` で Hugging Face から版と sha256 を決めて取ってくる。リポジトリにもブラウザ版にも入れない） | CC BY-SA 4.0。学習に使われた文章は Wikipedia 日本語版・CC-100 と OSCAR の日本語の部分（配布元の説明より）。kotonami は重みを変えずに使う（F32 のまま読む）。出典と配布元の説明を `data/chargpt/SOURCE.txt`・`README.md` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
+| 文字の GPT-2：ku-nlp/gpt2-medium-japanese-char（作者 京都大学 言語メディア研究室。次の語の予測と、zenz で選ぶときの文の点に使う。`scripts/get_chargpt.sh` で Hugging Face から版と sha256 を決めて取ってくる。リポジトリにもブラウザ版にも入れない） | CC BY-SA 4.0。学習に使われた文章は Wikipedia 日本語版・CC-100 と OSCAR の日本語の部分（配布元の説明より）。kotonami は重みを変えずに使う（F32 のまま読む）。出典と配布元の説明を `data/chargpt/SOURCE.txt`・`README.md` に残す。人に渡すなら、出典とともに CC BY-SA 4.0 で |
 | sudachi.rs（Rust 版の形態素解析）・SudachiPy（Python 版） | Apache-2.0 |
 | ブラウザ版（`scripts/build_web.sh` が作る `web/dist/`。辞書と基礎の記録と文字の言語モデルと zenz を含む） | 上の辞書・基礎の記録・zenz のライセンスに従う。出典とライセンスの全文・エンジンに入った部品のライセンス（`licenses/`）を同じ所に置き、zip の中にも入れてある。人に渡すときは `web/dist/` をそのまま渡す |
 | Rust の部品（44 個。anyhow・indexmap・serde・serde_json と、その下の部品） | MIT・Apache-2.0・ISC・Zlib・Unicode-3.0 など（どれも自由に使える。配布するときは著作権の表示とライセンスの全文を添える） |

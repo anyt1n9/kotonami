@@ -5,7 +5,7 @@
 //!   --model    学習をこのファイルから読み、終わるときに保存する（つけなければ、どこにも保存しない）
 //!   --no-base  基礎の記録（data/base/base.tsv）・文字の言語モデル（data/base/charlm.bin）・zenz を使わない
 //!   --no-zenz  zenz（data/zenz/。scripts/get_zenz.sh で取ってくる）を使わない
-//!   --no-gpt   次の語の予測に文字の GPT-2（data/chargpt/。scripts/get_chargpt.sh で取ってくる）を使わない
+//!   --no-gpt   次の語の予測と、zenz で選ぶときの文の点に、文字の GPT-2（data/chargpt/。scripts/get_chargpt.sh で取ってくる）を使わない
 //!   --no-learn 確定した結果から学ばない
 
 use std::fs;
