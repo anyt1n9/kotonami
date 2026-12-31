@@ -326,10 +326,11 @@ pub fn run(
                 n += 1;
                 let ok = out == it.surface || it.alts.contains(&out);
                 exact += usize::from(ok);
+                let only_variant = variants
+                    && !ok
+                    && std::iter::once(&it.surface).chain(&it.alts).any(|s| same_words(analyzer, &out, s));
                 if variants {
-                    variant += usize::from(
-                        ok || std::iter::once(&it.surface).chain(&it.alts).any(|s| same_words(analyzer, &out, s)),
-                    );
+                    variant += usize::from(ok || only_variant);
                 }
                 errs += std::iter::once(&it.surface).chain(&it.alts).map(|s| lev(&out, s)).min().unwrap_or(0);
                 chars += it.surface.chars().count();
@@ -337,6 +338,9 @@ pub fn run(
                     let e = c.entry((it.reading.clone(), it.surface.clone())).or_default();
                     if !it.alts.is_empty() && !e.contains_key("許す") {
                         e.insert("許す".to_string(), it.alts.join("／"));
+                    }
+                    if only_variant {
+                        e.insert(format!("{label}：書き分けだけ"), "はい".to_string());
                     }
                     e.insert(label.to_string(), out);
                 }

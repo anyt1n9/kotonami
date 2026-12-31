@@ -68,6 +68,7 @@ class Params:
     seg_disc: float = 7.0      # 1 段目の組：組の回数から引く数（引いて残らなければ使わない）
     seg_base_cap: float = 3.0  # 1 段目の組：対数比の上限（下限はその負）
     seg_start: float = 2000.0  # 1 段目：文の頭で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
+    start_suf_noun: bool = True  # 2 段目：文の頭の 1 つ目の区切りでは、接尾語の項目の候補を名詞として数える（さ が大きい → 差が大きい）
     num_ctr: int = 1000        # 数のすぐあとに助数詞が続くつながりのコストから引く数（1 段目と 2 段目の候補のコスト）。0 なら使わない
     num_pin: float = 10000.0   # 2 段目：次の区切りが助数詞になれるとき、数の候補の値から引く数（_lift_numbers）。0 なら使わない
     gate_w: float = 4.0        # 話題の近さ：文脈があなたの記録に近いほど学習を強く効かせる（ロジスティック関数の傾き）。0 なら使わない
@@ -205,6 +206,7 @@ class _Scorer:
         base_topic = bool(self.p.w_base_topic) and self.base is not None and self.base.units > 0
         self.ctx = ctx if (ctx and self.p.use_context and (conv.user or base_topic)) else None
         self.local: list[str] = []  # 同じ読みの中のほかの区切りの語の芯（話題だけに使う）
+        self.start = False  # 文の頭から変換しているか（1 つ目の区切りの接尾語の項目を、名詞として数える）
         # 次の区切り（1 回目に選んだ表記）：(読み, 表記, 分類)。その次の区切りの (読み, 表記) も（次が助詞のときに使う）
         self.next: Optional[tuple] = None
         self.next2: Optional[tuple] = None
@@ -961,6 +963,7 @@ class Converter:
         sc = _Scorer(self, ctx)
         at_bos = prev == BOS
         prev, start = split_prev(prev)
+        sc.start = start
         path, rd, lid = self._segment(sc, reading, prev, start)
         lm = self._active_lm()
         # 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
@@ -1095,10 +1098,16 @@ class Converter:
         """2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。"""
         conn = self._conn()
         scored: dict[str, tuple] = {}
+        # 文の頭の 1 つ目の区切り（直前が文頭の 0 番）では、接尾語の項目の候補を名詞として数える（start_suf_noun）。
+        # 項目のコストはそのまま使う（engine.rs の candidates）
+        suf_noun = sc.start and prev_rid == 0 and self.params.start_suf_noun
         for s, l_, r_, c_ in sc.all_entries(r):
+            k = self.sys.cls[l_]
+            if suf_noun and k == 'SUF':
+                k = 'N'
             v = c_ + conn[prev_rid, l_] + conn[r_, next_lid]
             if s not in scored or v < scored[s][0]:
-                scored[s] = (float(v), r_, self.sys.cls[l_])
+                scored[s] = (float(v), r_, k)
         nid = self.sys.noun_id
         if not scored:
             scored[r] = (10000.0, nid, 'N')

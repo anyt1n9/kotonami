@@ -118,6 +118,8 @@ pub struct Params {
     pub seg_base_cap: f64,
     /// 1 段目：文の頭（直前の語の印が <BOS>）で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
     pub seg_start: f64,
+    /// 2 段目：文の頭の 1 つ目の区切りでは、接尾語の項目の候補を名詞として数える（さ が大きい → 差が大きい）
+    pub start_suf_noun: bool,
     /// 数（一・二…）のすぐあとに助数詞（匹・頭・台…）が続くつながりのコストから引く数（一｜匹 を 位置｜引き・似｜匹 より
     /// 選びやすく）。1 段目にも 2 段目の候補のコストにも効く。0 なら使わない
     pub num_ctr: i32,
@@ -278,6 +280,7 @@ impl Default for Params {
             seg_disc: 7.0,
             seg_base_cap: 3.0,
             seg_start: 2000.0,
+            start_suf_noun: true,
             num_ctr: 1000,
             num_pin: 10000.0,
             gate_w: 4.0,
@@ -461,6 +464,8 @@ struct Scorer<'a> {
     bi_w_cache: HashMap<(String, String), Option<Rc<Weighted>>>,
     /// rel_gates（はじめて使うときに計算する）
     rel: Option<Rc<Vec<f64>>>,
+    /// 文の頭から変換しているか（直前の語の印が <BOS>。1 つ目の区切りの接尾語の項目を、名詞として数える）
+    start: bool,
 }
 
 /// あなたの記録の回数を、文書ごとの話題の近さ g で重みづけたもの：
@@ -512,6 +517,7 @@ impl<'a> Scorer<'a> {
             uni_w_cache: HashMap::new(),
             bi_w_cache: HashMap::new(),
             rel: None,
+            start: false,
         }
     }
 
@@ -1720,6 +1726,7 @@ impl<'a> Converter<'a> {
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
         let at_bos = prev == BOS;
         let (prev, start) = split_prev(prev);
+        sc.start = start;
         let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
         let lm = self.active_lm();
         // 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
@@ -2167,9 +2174,17 @@ impl<'a> Converter<'a> {
         next_lid: u16,
     ) -> Vec<Candidate> {
         let mut scored: Scored = IndexMap::new();
+        // 文の頭の 1 つ目の区切り（直前が文頭の 0 番）では、接尾語の項目の候補を名詞として数える（start_suf_noun）。
+        // 文の頭には接尾語は来ないが、差・町・箱 などは文頭のつながりでも接尾語の項目のほうが安く、その項目が選ばれる。
+        // 接尾語のまま数えると、名詞として学んだ回数（差）が効かず、かなの さ に、長さ の さ として学んだ回数が効いてしまう。
+        // 項目のコストはそのまま使う（名詞の項目にすると、町 が 街 に負けるように、辞書の安さがなくなる）
+        let suf_noun = sc.start && prev_rid == 0 && self.params.start_suf_noun;
         for e in sc.all_entries(r).iter() {
+            let cls = match self.sys.cls[e.lid as usize] {
+                Cls::SUF if suf_noun => Cls::N,
+                c => c,
+            };
             let v = e.cost + (self.link(prev_rid, e.lid) + self.link(e.rid, next_lid)) as f64;
-            let cls = self.sys.cls[e.lid as usize];
             match scored.get_mut(e.surface.as_ref()) {
                 Some(old) if v < old.0 => *old = (v, e.rid, cls),
                 Some(_) => {}
@@ -2649,6 +2664,38 @@ mod tests {
         assert_eq!(segs.iter().map(|s| s.surface.as_str()).collect::<Vec<_>>(), vec!["一", "匹", "の"]);
         assert_eq!(segs[0].candidates[0].rid, 1); // 人名の「一」ではなく数の項目
         assert!(segs[0].candidates[0].why.contains("助数詞の前"));
+    }
+
+    /// 文の頭の接尾語の試験用の辞書：さ（接尾語の さ・接尾語の 差・名詞の 差）、の。つながりのコストはどれも 0
+    /// （接尾語の 差 のほうが名詞の 差 より安い。Mozc の 差・町・箱 と同じ）。
+    fn suffix_dict() -> SystemDictionary {
+        let id_def = "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,接尾,特殊,*,*,*,さ\n2 名詞,接尾,一般,*,*,*,*\n\
+                      3 名詞,一般,*,*,*,*,*\n4 助詞,連体化,*,*,*,*,の\n";
+        let words = ["さ\t1\t1\t0\tさ", "さ\t2\t2\t100\t差", "さ\t3\t3\t3000\t差", "の\t4\t4\t0\tの"];
+        let mut conn = vec![5i16];
+        conn.extend(std::iter::repeat_n(0i16, 25));
+        SystemDictionary::from_parts(id_def, &[words.join("\n")], conn).unwrap()
+    }
+
+    #[test]
+    fn suffix_at_start_counts_as_noun() {
+        let sys = suffix_dict();
+        // あなたは さ を、長さ の さ（接尾語）として 46 回、名詞の 差 として 6 回書いた
+        let mut user = UserModel::new();
+        let u = user.uni.entry("さ".to_string()).or_default();
+        u.insert(SurfCls("さ".to_string(), Cls::SUF), 46);
+        u.insert(SurfCls("差".to_string(), Cls::N), 6);
+        let first = |p: Params, prev: &str| {
+            let conv = Converter::new(&sys, Some(&user), Params { use_lm: false, ..p });
+            conv.convert("さの", None, 3, prev)[0].candidates[0].clone()
+        };
+        // 前のやり方：文の頭でも 差 は接尾語の項目になり、名詞として学んだ 6 回が効かない。かなの さ に 46 回が効く
+        assert_eq!(first(Params { start_suf_noun: false, ..Params::default() }, "<BOS>").surface, "さ");
+        // いま：文の頭では接尾語の項目を名詞として数える。項目（右 ID）は安い接尾語のまま
+        let c = first(Params::default(), "<BOS>");
+        assert_eq!((c.surface.as_str(), c.cls, c.rid), ("差", Cls::N, 2));
+        // 文の途中（直前に語がある）では、接尾語のまま
+        assert_eq!(first(Params::default(), "<MID>").surface, "さ");
     }
 
     /// 話題の近さの試験用の基礎の記録：写真 と 撮影、猫 と 庭 は 2 段落ずつ、空 と 雲 が 200 段落。
