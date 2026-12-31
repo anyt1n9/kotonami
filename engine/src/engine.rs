@@ -103,6 +103,8 @@ pub struct Params {
     pub seg_w: f64,
     /// 1 段目：上げる幅の上限
     pub seg_cap: f64,
+    /// 1 段目：よく使う読みの内容語の候補を、表記によらず同じだけ上げる（回数はその読みで使った内容語の合計）
+    pub seg_span: bool,
     /// 1 段目：一般の文章でよく続く語の組（内容語どうし・内容語＋助詞＋内容語）の対数比を、区切り方に効かせる強さ。
     /// 0 なら使わない
     pub seg_base: f64,
@@ -116,6 +118,23 @@ pub struct Params {
     pub seg_base_cap: f64,
     /// 1 段目：文の頭（直前の語の印が <BOS>）で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
     pub seg_start: f64,
+    /// 数（一・二…）のすぐあとに助数詞（匹・頭・台…）が続くつながりのコストから引く数（一｜匹 を 位置｜引き・似｜匹 より
+    /// 選びやすく）。1 段目にも 2 段目の候補のコストにも効く。0 なら使わない
+    pub num_ctr: i32,
+    /// 2 段目：次の区切りが助数詞になれるとき、数の候補の値から引く数（あなたがよく使う「位置」が、いち｜ひき の「一」を
+    /// 押しのけないように。lift_numbers）。0 なら使わない
+    pub num_pin: f64,
+    /// 話題の近さ：いまの文脈があなたの記録に近いほど、学習を強く効かせる（近さの対数比 F の、ロジスティック関数の傾き）。
+    /// 0 なら使わない（いつも強さ 1）
+    pub gate_w: f64,
+    /// 話題の近さ：強さが半分になる F
+    pub gate_mid: f64,
+    /// 話題の近さ：あなたの記録で語の出やすさを数えるとき、一般の文章の出やすさに寄せる強さ
+    pub gate_mu: f64,
+    /// 話題の近さ：強さがこれより小さければ、あなたの記録がある所でも基礎（一般の文章）の記録を使う
+    pub gate_base: f64,
+    /// 話題の近さを、表記（かなで書くか漢字で書くか）の記録にも掛ける
+    pub gate_style: bool,
     /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     pub margin: f64,
     /// 基礎（一般の文章から学んだ記録）：頻度をどれだけ信じないか（大きいほど辞書寄り）
@@ -237,12 +256,20 @@ impl Default for Params {
             context_chars: 300,
             seg_w: 300.0,
             seg_cap: 1500.0,
+            seg_span: true,
             seg_base: 1.4,
             seg_tri: 1.0,
             seg_kappa: 50.0,
             seg_disc: 7.0,
             seg_base_cap: 3.0,
             seg_start: 2000.0,
+            num_ctr: 1000,
+            num_pin: 10000.0,
+            gate_w: 4.0,
+            gate_mid: -0.5,
+            gate_mu: 50.0,
+            gate_base: 0.5,
+            gate_style: false,
             margin: 4200.0,
             base_alpha: 200.0,
             base_beta: 50.0,
@@ -403,6 +430,8 @@ struct Scorer<'a> {
     base_topic_cache: HashMap<String, f64>,
     emb_cache: HashMap<String, Option<f64>>,
     ents_cache: HashMap<String, Rc<Vec<Ent<'a>>>>,
+    /// 話題の近さから決めた、学習の強さ（はじめて使うときに計算する）
+    gate: Option<f64>,
 }
 
 impl<'a> Scorer<'a> {
@@ -427,7 +456,48 @@ impl<'a> Scorer<'a> {
             base_topic_cache: HashMap::new(),
             emb_cache: HashMap::new(),
             ents_cache: HashMap::new(),
+            gate: None,
         }
+    }
+
+    /// 話題の近さ：いまの文脈が、あなたの記録（学んだ文章）にどれだけ近いかから決める、学習の強さ（0〜1）。
+    ///
+    /// 文脈の語の芯ごとの log( P_あなた(語) / P_一般(語) ) を、近さの重みで平均したもの F を
+    /// 1 / (1 + exp(-gate_w (F - gate_mid))) にする。P_あなた(語) = (語が出た段落の数 + gate_mu P_一般(語)) / (段落の数 + gate_mu)、
+    /// P_一般(語) = (基礎の記録で語が出た段落の数 + 0.5) / (段落の数 + 1)。技術の文書ばかり学んだあとに動物の写真の説明を
+    /// 打つと、文脈の語（草原・シマウマ）があなたの記録にほとんどなく、F が負になって学習が弱まる。
+    /// gate_w が 0 か、文脈・あなたの記録・基礎の話題がなければ 1。
+    fn gate(&mut self) -> f64 {
+        if let Some(g) = self.gate {
+            return g;
+        }
+        let g = self.compute_gate();
+        self.gate = Some(g);
+        g
+    }
+
+    fn compute_gate(&self) -> f64 {
+        let p = self.p;
+        let (Some(u), Some(ctx), Some(b)) = (self.user, self.ctx, self.base) else {
+            return 1.0;
+        };
+        if p.gate_w == 0.0 || u.n_units == 0 || b.topic_units() == 0 || ctx.weights.is_empty() {
+            return 1.0;
+        }
+        let (nu, nb) = (u.n_units as f64, b.topic_units() as f64);
+        let (mut sw, mut sl) = (0.0, 0.0);
+        for (k, &w) in &ctx.weights {
+            let pb = (b.key_units(k) as f64 + 0.5) / (nb + 1.0);
+            let cu = u.key_count.get(k.as_str()).copied().unwrap_or(0) as f64;
+            let pu = (cu + p.gate_mu * pb) / (nu + p.gate_mu);
+            sl += w * (pu / pb).ln();
+            sw += w;
+        }
+        let f = sl / sw;
+        if std::env::var_os("KOTONAMI_GATE_LOG").is_some() {
+            eprintln!("gate F {f:.4}");
+        }
+        1.0 / (1.0 + (-p.gate_w * (f - p.gate_mid)).exp())
     }
 
     fn all_entries(&mut self, r: &str) -> Rc<Vec<Ent<'a>>> {
@@ -506,15 +576,26 @@ impl<'a> Scorer<'a> {
         } else {
             all.as_ref().clone()
         };
-        // よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき）
+        // よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき。話題の近さ g を掛ける）
+        let g = self.gate();
         if let Some(u) = user.uni.get(r) {
-            if !u.is_empty() && r.chars().count() >= 2 && self.p.seg_w != 0.0 {
+            if !u.is_empty() && r.chars().count() >= 2 && self.p.seg_w != 0.0 && g > 0.0 {
+                // seg_span なら、この読みで使った内容語の回数の合計で、内容語の候補をみな同じだけ上げる（区切り方だけに効かせ、
+                // どの表記を選ぶかは 2 段目に任せる。いち｜ひき で、よく使う「位置」だけが上がって「一」が負けないように）
+                let span: u32 = if self.p.seg_span {
+                    u.iter().filter(|(k, _)| k.1.is_content()).map(|(_, &n)| n).sum()
+                } else {
+                    0
+                };
                 for e in ents.iter_mut() {
                     let cls = self.sys.cls[e.lid as usize];
-                    let n =
-                        if cls.is_content() { u.get(&SurfClsRef(&e.surface, cls)).copied().unwrap_or(0) } else { 0 };
+                    let n = match (cls.is_content(), self.p.seg_span) {
+                        (false, _) => 0,
+                        (true, true) => span,
+                        (true, false) => u.get(&SurfClsRef(&e.surface, cls)).copied().unwrap_or(0),
+                    };
                     if n != 0 {
-                        e.cost -= self.p.seg_cap.min(self.p.seg_w * (n as f64).ln_1p());
+                        e.cost -= g * self.p.seg_cap.min(self.p.seg_w * (n as f64).ln_1p());
                     }
                 }
             }
@@ -708,6 +789,8 @@ impl<'a> Scorer<'a> {
     /// 漢字の候補ごとに、その語の芯（付い → 付・つ、その時 → 時・とき）をあなたがかなと漢字のどちらで書いてきたかで分ける。
     /// ひらがなの候補の確率は、まず「漢字の語をかなで書いたもの」の分（その読みでの記録から。助詞の「か」や
     /// 「について」の「つい」のような、漢字のない語の分は除く）を、漢字の候補の確率に比例して、それぞれの語のかな書きと見る。
+    /// scale は記録の回数に掛ける数（話題の近さ。1 ならそのまま）。
+    #[allow(clippy::too_many_arguments)]
     fn notation(
         &self,
         user: &UserModel,
@@ -716,6 +799,7 @@ impl<'a> Scorer<'a> {
         elig: &[usize],
         p: &mut [f64],
         why: &mut [Vec<String>],
+        scale: f64,
     ) {
         let Some(k0) = scored.get_index_of(r) else {
             return;
@@ -727,8 +811,9 @@ impl<'a> Scorer<'a> {
             return;
         }
         let (only, kl) = user.kana.get(r).copied().unwrap_or((0, 0));
-        let tr = (kl as f64 + self.p.kana_eps) / ((only + kl) as f64 + self.p.kana_eps);
-        let (pk, g, pk_before) = (p[k0] * tr, self.p.gamma, p[k0]);
+        let eps = self.p.kana_eps / scale;
+        let tr = (kl as f64 + eps) / ((only + kl) as f64 + eps);
+        let (pk, g, pk_before) = (p[k0] * tr, self.p.gamma / scale, p[k0]);
         let (mut gain, mut moved) = (Vec::new(), Vec::new());
         for &i in &kanji {
             let Some((k, rk)) = stem(scored.get_index(i).unwrap().0, r) else {
@@ -766,6 +851,8 @@ impl<'a> Scorer<'a> {
     /// prev2 は、直前の語が助詞のときだけ、その前の語（ほかは空）。
     fn rerank(&mut self, r: &str, scored: &Scored, prev_surface: &str, prev2: &str) -> Vec<Candidate> {
         let t = self.p.temp;
+        // 話題の近さから決めた学習の強さ（回数に掛ける＝強さの数を割る）
+        let g = self.gate();
         let m = scored.values().map(|v| v.0).fold(f64::INFINITY, f64::min);
         let w: Vec<f64> = scored.values().map(|v| (-(v.0 - m) / t).exp()).collect();
         let z = py_sum(w.iter().copied());
@@ -812,7 +899,8 @@ impl<'a> Scorer<'a> {
             // 文の頭のあとの記録も使わない（百科事典の文の頭に多い語は、ふつうの文の頭に多い語と違う）。
             // 直前の語が助詞なら、その前の内容語と助詞のあとの記録を重ねる（「を」のあとだけでは とる は「取る」が多いが、
             // 「写真を」のあとなら「撮る」、のように。直前の語の記録の代わりにすると、回数の少ない記録で強い記録を薄めてしまう）
-            let mine = self.user;
+            // 話題が遠くて学習が弱いとき（g < gate_base）は、あなたの記録がある所でも使う
+            let mine = if g < self.p.gate_base { None } else { self.user };
             if !mine.is_some_and(|m| m.uni.get(r).is_some_and(|u| !u.is_empty())) {
                 if let Some(c) = base.uni(r) {
                     update(&mut p, &mut why, &|s, cls| c.get(s, cls), self.p.base_alpha, self.p.base_cap, "");
@@ -833,19 +921,22 @@ impl<'a> Scorer<'a> {
         }
         if let Some(user) = self.user {
             // 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
-            self.notation(user, r, scored, &elig, &mut p, &mut why);
+            let gs = if self.p.gate_style { g } else { 1.0 };
+            if gs > 0.0 {
+                self.notation(user, r, scored, &elig, &mut p, &mut why, gs);
+            }
             let inf = f64::INFINITY;
-            if let Some(u) = user.uni.get(r) {
+            if let (Some(u), true) = (user.uni.get(r), g > 0.0) {
                 if !u.is_empty() {
                     let c = |s: &str, cls| u.get(&SurfClsRef(s, cls)).copied().unwrap_or(0);
-                    update(&mut p, &mut why, &c, self.p.alpha, inf, "頻度");
+                    update(&mut p, &mut why, &c, self.p.alpha / g, inf, "頻度");
                 }
             }
-            if !prev_surface.is_empty() {
+            if !prev_surface.is_empty() && g > 0.0 {
                 if let Some(b) = user.bi.get(&PairRef(prev_surface, r)) {
                     if !b.is_empty() {
                         let c = |s: &str, cls| b.get(&SurfClsRef(s, cls)).copied().unwrap_or(0);
-                        update(&mut p, &mut why, &c, self.p.beta, inf, &format!("「{prev_surface}」のあと"));
+                        update(&mut p, &mut why, &c, self.p.beta / g, inf, &format!("「{prev_surface}」のあと"));
                     }
                 }
             }
@@ -1339,6 +1430,17 @@ impl<'a> Converter<'a> {
 
     /// 読みを変換する。prev：直前の語の印（user_model::prev_marker。文の頭なら <BOS>、数字のあとなら <NUM>、
     /// 文の途中なら <MID>）。
+    /// 語どうしのつながりのコスト（左の語の右 ID、右の語の左 ID）。数のすぐあとに助数詞が続くなら num_ctr を引く。
+    #[inline]
+    pub(crate) fn link(&self, rid: u16, lid: u16) -> i32 {
+        let c = self.sys.conn(rid, lid);
+        if self.params.num_ctr != 0 && self.sys.num[rid as usize] && self.sys.ctr[lid as usize] {
+            c - self.params.num_ctr
+        } else {
+            c
+        }
+    }
+
     pub fn convert(&self, reading: &str, ctx: Option<&Context>, n_candidates: usize, prev: &str) -> Vec<Segment> {
         let mut sc = Scorer::new(self, ctx);
         let chars: Vec<usize> = reading.char_indices().map(|(b, _)| b).chain([reading.len()]).collect();
@@ -1352,7 +1454,8 @@ impl<'a> Converter<'a> {
         let mut segs = self.build(&mut sc, reading, &chars, &spans, None, prev, n_keep).unwrap_or_default();
         if let Some(lm) = lm {
             let eos = reading.ends_with(['。', '！', '？', '!', '?']);
-            let hyps = self.choose_sentence(lm, sc.user, &segs, at_bos, eos);
+            let gate = sc.gate();
+            let hyps = self.choose_sentence(lm, sc.user, gate, &segs, at_bos, eos);
             let p = &self.params;
             let mut pick = Pick::Hyp(0);
             if let Some(z) = self.active_zenz() {
@@ -1421,6 +1524,9 @@ impl<'a> Converter<'a> {
                 let next_lid = spans.get(k + 1).map(|x| x.2).unwrap_or(0);
                 let r = slice(st, en);
                 let mut cands = self.candidates(sc, r, prev_rid, &prev_surface, &prev2, next_lid);
+                if let Some(&(ns, ne, _)) = spans.get(k + 1) {
+                    self.lift_numbers(sc, &mut cands, r, spans[k].2, slice(ns, ne), next_lid);
+                }
                 if let Some(f) = force {
                     let i = cands.iter().position(|c| c.surface == f[k])?;
                     let c = cands.remove(i);
@@ -1471,6 +1577,7 @@ impl<'a> Converter<'a> {
         hyps: &[(f64, Vec<usize>)],
     ) -> Pick {
         let p = &self.params;
+        let gate = sc.gate();
         let text_of = |picks: &[usize]| -> String {
             segs.iter().zip(picks).map(|(s, &j)| s.candidates[j].surface.as_str()).collect()
         };
@@ -1524,7 +1631,7 @@ impl<'a> Converter<'a> {
                     .count();
                 let v = hyps[0].0 + p.lm_w * LN_10 * (lp(&t) - lp0)
                     - p.zenz_gen_change * n_changes(&all[0], &t) as f64
-                    - p.zenz_gen_user * lost as f64;
+                    - p.zenz_gen_user * gate * lost as f64;
                 opts.push((v, None, t));
                 gens.push(g);
             }
@@ -1588,7 +1695,7 @@ impl<'a> Converter<'a> {
                             continue;
                         }
                         let Ok(jj) = tb.binary_search(&(tb[j] + sf.len())) else { continue };
-                        let v = c0 + cost + self.sys.conn(rid0, lid) as f64;
+                        let v = c0 + cost + self.link(rid0, lid) as f64;
                         let slot = &mut best[at(k, jj)];
                         if slot.as_ref().is_none_or(|x| v < x.0) {
                             *slot = Some((v, rid, at(i, j), lid, sf.to_string()));
@@ -1618,7 +1725,7 @@ impl<'a> Converter<'a> {
     ///
     /// 組み合わせの値は、区切りごとの（1 位との点の差 ÷ temp。候補の確率の対数に当たる）の和に、
     /// lm_w × ln P(文の文字の並び) と lm_char × 字数を足し、1 位から変えた区切りごとに lm_change を引いたもの
-    /// （1 位があなたの記録にある書き方なら、さらに lm_user を引く）。
+    /// （1 位があなたの記録にある書き方なら、さらに lm_user × gate を引く。gate は話題の近さから決めた学習の強さ）。
     ///
     /// 区切りを前から 1 つずつ進め、値の高い順に lm_beam 個を残す（同じ値なら先に作ったほう）。
     /// 文の頭（bos）なら <s> から読み、読みが 。！？ で終わる（eos）なら最後に </s> の確率も足す。
@@ -1626,6 +1733,7 @@ impl<'a> Converter<'a> {
         &self,
         lm: &CharLm,
         user: Option<&UserModel>,
+        gate: f64,
         segs: &[Segment],
         bos: bool,
         eos: bool,
@@ -1646,7 +1754,7 @@ impl<'a> Converter<'a> {
                     let (h, lp) = lm.extend(hist, &c.surface);
                     let chg = match j {
                         0 => 0.0,
-                        _ if known[0] => p.lm_change + p.lm_user,
+                        _ if known[0] => p.lm_change + p.lm_user * gate,
                         _ => p.lm_change,
                     };
                     let x = v - (c.score - m) / p.temp
@@ -1733,9 +1841,9 @@ impl<'a> Converter<'a> {
                 }
                 // いちばん小さい道（同点なら先の節。numpy の argmin と同じ）
                 let mut best_p = ends[i][0];
-                let mut best = total[best_p] + self.sys.conn(nodes[best_p].rid, lid) as f64 + extra[0];
+                let mut best = total[best_p] + self.link(nodes[best_p].rid, lid) as f64 + extra[0];
                 for (pi, &p) in ends[i].iter().enumerate().skip(1) {
-                    let v = total[p] + self.sys.conn(nodes[p].rid, lid) as f64 + extra[pi];
+                    let v = total[p] + self.link(nodes[p].rid, lid) as f64 + extra[pi];
                     if v < best {
                         best = v;
                         best_p = p;
@@ -1788,7 +1896,7 @@ impl<'a> Converter<'a> {
     ) -> Vec<Candidate> {
         let mut scored: Scored = IndexMap::new();
         for e in sc.all_entries(r).iter() {
-            let v = e.cost + (self.sys.conn(prev_rid, e.lid) + self.sys.conn(e.rid, next_lid)) as f64;
+            let v = e.cost + (self.link(prev_rid, e.lid) + self.link(e.rid, next_lid)) as f64;
             let cls = self.sys.cls[e.lid as usize];
             match scored.get_mut(e.surface.as_ref()) {
                 Some(old) if v < old.0 => *old = (v, e.rid, cls),
@@ -1810,6 +1918,39 @@ impl<'a> Converter<'a> {
         // 直前の語が助詞なら、その前の語も見る（基礎の記録）。文の頭・数字の印は語ではないので見ない
         let p_word = self.sys.cls[prev_rid as usize] == Cls::P && prev2 != BOS && prev2 != NUM;
         sc.rerank(r, &scored, prev_surface, if p_word { prev2 } else { "" })
+    }
+
+    /// 2 段目：次の区切りが助数詞になれるとき、数の候補の値から num_pin を引いて並べ直す
+    /// （いち｜ひき の いち は、あなたがよく使う「位置」より「一」）。
+    ///
+    /// 見るのは、1 段目でこの区切りが助詞・助動詞でなく（庭 に｜木 の「に」は数にしない）、次の区切りが名詞か接尾語で、
+    /// その読みに漢字の助数詞がある（ひき → 匹、とう → 頭）ときだけ。1 段目が次の区切りに助数詞を選んでいなくてもよい
+    /// （似｜等 の 等 は接尾語の「など」）。
+    fn lift_numbers(&self, sc: &mut Scorer<'_>, cands: &mut [Candidate], r: &str, lid: u16, next_r: &str, next_lid: u16) {
+        let p = &self.params;
+        if p.num_pin == 0.0
+            || matches!(self.sys.cls[lid as usize], Cls::P | Cls::AUX)
+            || !matches!(self.sys.cls[next_lid as usize], Cls::N | Cls::SUF)
+            || !sc.all_entries(next_r).iter().any(|e| self.sys.ctr[e.lid as usize] && has_kanji(&e.surface))
+        {
+            return;
+        }
+        // 数の項目がある表記（一 には人名の項目もあるので、いちばん安い項目の品詞では見ない）。右 ID を数のものにする
+        // （次の区切りで、数のあとの助数詞のつながりを見るように）
+        let ents = sc.all_entries(r);
+        let mut hit = false;
+        for c in cands.iter_mut() {
+            if let Some(e) = ents.iter().find(|e| e.surface == c.surface && self.sys.num[e.lid as usize]) {
+                c.score -= p.num_pin;
+                c.rid = e.rid;
+                c.cls = self.sys.cls[e.lid as usize];
+                c.why = if c.why.is_empty() { "助数詞の前".to_string() } else { format!("{}・助数詞の前", c.why) };
+                hit = true;
+            }
+        }
+        if hit {
+            cands.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap()); // 安定な並べ替え
+        }
     }
 
     pub fn convert_text(&self, reading: &str, ctx: Option<&Context>, prev: &str) -> String {
@@ -1960,7 +2101,7 @@ mod tests {
         let pick = |p: Params, user: Option<&UserModel>| {
             let conv = Converter::new(&sys, None, p);
             let mut s = segs();
-            let hyps = conv.choose_sentence(&lm, user, &s, true, false);
+            let hyps = conv.choose_sentence(&lm, user, 1.0, &s, true, false);
             assert!(hyps.windows(2).all(|w| w[0].0 >= w[1].0));
             super::put_first(&mut s, &hyps[0].1);
             assert_eq!(s[0].surface, s[0].candidates[0].surface);
@@ -2149,6 +2290,93 @@ mod tests {
         let mut conn = vec![5i16];
         conn.extend(std::iter::repeat_n(0i16, 25));
         SystemDictionary::from_parts(id_def, &[words.join("\n")], conn).unwrap()
+    }
+
+    /// 数と助数詞の試験用の辞書：いち（一・位置・人名の一）、ひき（匹・接尾語の引き）、の。
+    /// 数のあとに接尾語（助数詞でない）が続くつながりだけ高くする（ほかは 0）。
+    fn number_dict() -> SystemDictionary {
+        let id_def = "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,数,漢数字,*,*,*,*\n2 名詞,接尾,助数詞,*,*,*,*\n\
+                      3 名詞,接尾,一般,*,*,*,*\n4 名詞,サ変接続,*,*,*,*,*\n5 名詞,固有名詞,人名,姓,*,*,*\n\
+                      6 助詞,連体化,*,*,*,*,の\n7 名詞,一般,*,*,*,*,*\n";
+        let words = [
+            "いち\t1\t1\t2793\t一",
+            "いち\t4\t4\t3225\t位置",
+            "いち\t5\t5\t5185\t一",
+            "ひき\t2\t2\t3429\t匹",
+            "ひき\t3\t3\t275\t引き",
+            "の\t6\t6\t0\tの",
+        ];
+        let mut conn = vec![8i16];
+        let mut m = vec![0i16; 64];
+        m[8 + 3] = 5000; // 数 → 接尾語
+        conn.extend(m);
+        SystemDictionary::from_parts(id_def, &[words.join("\n")], conn).unwrap()
+    }
+
+    #[test]
+    fn numbers_before_counters() {
+        let sys = number_dict();
+        assert!(sys.num[1] && !sys.num[5] && sys.ctr[2] && !sys.ctr[3]);
+        // あなたは いち を「位置」と 17 回、「一」と 1 回書いた
+        let mut user = UserModel::new();
+        let u = user.uni.entry("いち".to_string()).or_default();
+        u.insert(SurfCls("位置".to_string(), Cls::N), 17);
+        u.insert(SurfCls("一".to_string(), Cls::N), 1);
+        let text = |p: Params| {
+            let conv = Converter::new(&sys, Some(&user), p);
+            conv.convert("いちひきの", None, 3, "<BOS>").iter().map(|s| s.surface.clone()).collect::<Vec<_>>().join("/")
+        };
+        // 前のやり方：1 段目は 位置｜引き、2 段目も「位置」
+        let old = Params { num_ctr: 0, num_pin: 0.0, seg_span: false, use_lm: false, ..Params::default() };
+        assert_eq!(text(old), "位置/引き/の");
+        // いま：ひき は助数詞になれるので、数の項目がある「一」を上げ、次の区切りは数のあとの「匹」
+        let conv = Converter::new(&sys, Some(&user), Params { use_lm: false, ..Params::default() });
+        let segs = conv.convert("いちひきの", None, 3, "<BOS>");
+        assert_eq!(segs.iter().map(|s| s.surface.as_str()).collect::<Vec<_>>(), vec!["一", "匹", "の"]);
+        assert_eq!(segs[0].candidates[0].rid, 1); // 人名の「一」ではなく数の項目
+        assert!(segs[0].candidates[0].why.contains("助数詞の前"));
+    }
+
+    #[test]
+    fn topic_gate() {
+        let sys = small_dict();
+        // 一般の文章の段落：写真 と 撮影、猫 と 庭 は 2 段落ずつ、空 と 雲 が 200 段落
+        let mut tc = TopicCounts::new();
+        for _ in 0..2 {
+            tc.add(&["写真".to_string(), "撮影".to_string()]);
+            tc.add(&["猫".to_string(), "庭".to_string()]);
+        }
+        for _ in 0..200 {
+            tc.add(&["空".to_string(), "雲".to_string()]);
+        }
+        let opt = TopicOpts { min_pair: 1, min_lr: -1e9, min_g2: -1e9, top: 10 };
+        let topic = tc.finish(|_| true, opt, 1);
+        let dir = std::env::temp_dir().join(format!("kotonami-gate-test-{}", std::process::id()));
+        let path = dir.join("base.tsv");
+        BaseModel::write(&UserModel::new(), &TriCounts::new(), &topic, &crate::embed::EmbTable::default(), &path)
+            .unwrap();
+        let b = BaseModel::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(b.topic_units(), 204);
+        // あなたの記録：1000 段落のうち 300 段落に 写真、200 段落に 撮影（猫・庭 は書いたことがない）
+        let mut user = UserModel::new();
+        user.n_units = 1000;
+        user.key_count.insert("写真".to_string(), 300);
+        user.key_count.insert("撮影".to_string(), 200);
+        let mut conv = Converter::new(&sys, Some(&user), Params::default());
+        conv.base = Some(&b);
+        let gate = |conv: &Converter, keys: &[&str]| {
+            let ks: Vec<(String, i64)> = keys.iter().map(|k| (k.to_string(), 0)).collect();
+            let ctx = super::Context::from_keys(&ks, 0);
+            Scorer::new(conv, Some(&ctx)).gate()
+        };
+        // あなたがよく書く話題なら強さはほぼ 1、書いたことのない話題ならほぼ 0
+        let (near, far) = (gate(&conv, &["写真", "撮影"]), gate(&conv, &["猫", "庭"]));
+        assert!(near > 0.99 && far < 0.01, "{near} {far}");
+        // 文脈がなければ 1。強さの傾きが 0 なら使わない
+        assert_eq!(Scorer::new(&conv, None).gate(), 1.0);
+        conv.params.gate_w = 0.0;
+        assert_eq!(gate(&conv, &["猫", "庭"]), 1.0);
     }
 
     #[test]

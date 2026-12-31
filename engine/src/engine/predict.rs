@@ -7,7 +7,7 @@
 //! − pred_conn_w × 直前の語とのつながりのコスト / temp
 //! + pred_freq_w × log(1 + 基礎の記録でのその表記の回数)
 //! + pred_len_w × 打った読みより長い字数
-//! + pred_user_w × log(1 + あなたがその読みでその表記を選んだ回数)
+//! + pred_user_w × 話題の近さ × log(1 + あなたがその読みでその表記を選んだ回数)
 //! + 話題・文書内の繰り返し（変換と同じ強さ）
 //!
 //! 文字の GPT-2 があれば（ku-nlp/gpt2-medium-japanese-char）、文字の言語モデルの代わりに
@@ -202,6 +202,8 @@ impl<'a> Converter<'a> {
         };
         let p = &self.params;
         let mut sc = Scorer::new(self, ctx);
+        // 話題の近さから決めた学習の強さ（あなたがその表記を選んだ回数の分に掛ける）
+        let gate = sc.gate();
         let starts: Vec<String> = if pending.is_empty() {
             vec![String::new()]
         } else {
@@ -257,7 +259,7 @@ impl<'a> Converter<'a> {
                     continue;
                 }
                 let Some(c1) = s.chars().next() else { continue };
-                let conn = prev_rid.map_or(0.0, |rid| self.sys.conn(rid, e.lid) as f64);
+                let conn = prev_rid.map_or(0.0, |rid| self.link(rid, e.lid) as f64);
                 let freq = if p.pred_freq_w != 0.0 { self.base.map_or(0, |b| b.surface_count(s)) } else { 0 };
                 let user = if used.is_empty() { 0 } else { used.get(s).copied().unwrap_or(0) };
                 let mut cx = 0.0;
@@ -269,7 +271,7 @@ impl<'a> Converter<'a> {
                 let cheap = -p.pred_cost_w * e.cost / p.temp - p.pred_conn_w * conn / p.temp
                     + p.pred_freq_w * (freq as f64).ln_1p()
                     + p.pred_len_w * extra as f64
-                    + p.pred_user_w * (user as f64).ln_1p()
+                    + p.pred_user_w * gate * (user as f64).ln_1p()
                     + cx;
                 let (lp1, t1) = *c1_cache.entry(c1).or_insert_with(|| {
                     let mut b = [0u8; 4];

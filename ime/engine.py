@@ -61,12 +61,20 @@ class Params:
     context_chars: int = 300   # 文脈として読む、カーソルの前の文字数
     seg_w: float = 300.0       # 1 段目：よく使う内容語を上げる強さ（× log(1+回数)）
     seg_cap: float = 1500.0    # 1 段目：上げる幅の上限
+    seg_span: bool = True      # 1 段目：よく使う読みの内容語の候補を、表記によらず同じだけ上げる（回数はその読みの内容語の合計）
     seg_base: float = 1.4      # 1 段目：一般の文章でよく続く語の組の対数比を、区切り方に効かせる強さ。0 なら使わない
     seg_tri: float = 1.0       # 1 段目の組：助詞をはさんだ組（その前の語・助詞・今の語）に掛ける重み
     seg_kappa: float = 50.0    # 1 段目の組：回数の少ない語を中立に寄せる強さ
     seg_disc: float = 7.0      # 1 段目の組：組の回数から引く数（引いて残らなければ使わない）
     seg_base_cap: float = 3.0  # 1 段目の組：対数比の上限（下限はその負）
     seg_start: float = 2000.0  # 1 段目：文の頭で、最初の語が助詞・助動詞の道に足すコスト（の｜どの痛み → 喉の痛み）
+    num_ctr: int = 1000        # 数のすぐあとに助数詞が続くつながりのコストから引く数（1 段目と 2 段目の候補のコスト）。0 なら使わない
+    num_pin: float = 10000.0   # 2 段目：次の区切りが助数詞になれるとき、数の候補の値から引く数（_lift_numbers）。0 なら使わない
+    gate_w: float = 4.0        # 話題の近さ：文脈があなたの記録に近いほど学習を強く効かせる（ロジスティック関数の傾き）。0 なら使わない
+    gate_mid: float = -0.5     # 話題の近さ：強さが半分になる近さ
+    gate_mu: float = 50.0      # 話題の近さ：あなたの記録での語の出やすさを、一般の文章の出やすさに寄せる強さ
+    gate_base: float = 0.5     # 話題の近さ：強さがこれより小さければ、あなたの記録がある所でも基礎の記録を使う
+    gate_style: bool = False   # 話題の近さを、表記（かなか漢字か）の記録にも掛ける
     margin: float = 4200.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
     base_beta: float = 50.0    # 基礎の直前の語：同上
@@ -183,6 +191,31 @@ class _Scorer:
         self._base_topic: dict[str, float] = {}
         self._emb: dict[str, Optional[float]] = {}
         self._ents: dict[str, list] = {}
+        self._gate: Optional[float] = None
+
+    def gate(self) -> float:
+        """話題の近さから決める学習の強さ（0〜1。engine.rs の gate）。文脈の語の芯ごとの log( P_あなた(語) / P_一般(語) ) を
+        近さの重みで平均したもの F を、1 / (1 + exp(-gate_w (F - gate_mid))) にする。"""
+        if self._gate is None:
+            self._gate = self._compute_gate()
+        return self._gate
+
+    def _compute_gate(self) -> float:
+        p, u, ctx, b = self.p, self.user, self.ctx, self.base
+        if u is None or ctx is None or b is None:
+            return 1.0
+        if not p.gate_w or not u.n_units or not b.units or not ctx.weights:
+            return 1.0
+        nu, nb = float(u.n_units), float(b.units)
+        sw = sl = 0.0
+        for k, w in ctx.weights.items():
+            pb = (b.key_units.get(k, 0) + 0.5) / (nb + 1.0)
+            cu = float(u.key_count.get(k, 0))
+            pu = (cu + p.gate_mu * pb) / (nu + p.gate_mu)
+            sl += w * math.log(pu / pb)
+            sw += w
+        f = sl / sw
+        return 1.0 / (1.0 + math.exp(-p.gate_w * (f - p.gate_mid)))
 
     def all_entries(self, r: str) -> list:
         if r in self._ents:
@@ -226,13 +259,19 @@ class _Scorer:
                                                        if e[0] in used or e[0] in mine]
             # よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき）
             u = self.user.uni.get(r)
-            if u and len(r) >= 2 and self.p.seg_w:
+            g = self.gate()   # 話題の近さから決めた学習の強さを掛ける
+            if u and len(r) >= 2 and self.p.seg_w and g > 0.0:
+                # seg_span なら、この読みで使った内容語の回数の合計で、内容語の候補をみな同じだけ上げる（区切り方だけに効かせる）
+                span = sum(n for (_, c), n in u.items() if c in CONTENT_CLASSES) if self.p.seg_span else 0
                 out = []
                 for s, l_, r_, c_ in ents:
                     cls = self.c.sys.cls[l_]
-                    n = u.get((s, cls), 0) if cls in CONTENT_CLASSES else 0
+                    if cls not in CONTENT_CLASSES:
+                        n = 0
+                    else:
+                        n = span if self.p.seg_span else u.get((s, cls), 0)
                     if n:
-                        c_ = c_ - min(self.p.seg_cap, self.p.seg_w * math.log1p(n))
+                        c_ = c_ - g * min(self.p.seg_cap, self.p.seg_w * math.log1p(n))
                     out.append((s, l_, r_, c_))
                 ents = out
         elif len(ents) > self.p.lattice_limit:
@@ -389,8 +428,8 @@ class _Scorer:
             self._emb[key] = v
         return self._emb[key]
 
-    def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict) -> None:
-        """表記：ひらがなの候補と漢字の候補のあいだで確率を移す。
+    def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict, scale: float = 1.0) -> None:
+        """表記：ひらがなの候補と漢字の候補のあいだで確率を移す（scale は記録の回数に掛ける数。話題の近さ）。
 
         漢字の候補ごとに、その語の芯（付い → 付・つ、その時 → 時・とき）をあなたがかなと漢字のどちらで書いてきたかで分ける。
         ひらがなの候補の確率は、まず「漢字の語をかなで書いたもの」の分（その読みでの記録から。助詞の「か」や
@@ -403,8 +442,9 @@ class _Scorer:
         if tot <= 0:
             return
         only, kl = self.user.kana.get(r, (0, 0))
-        tr = (kl + self.p.kana_eps) / (only + kl + self.p.kana_eps)
-        pk, g, pk_before = p[r] * tr, self.p.gamma, p[r]
+        eps = self.p.kana_eps / scale
+        tr = (kl + eps) / (only + kl + eps)
+        pk, g, pk_before = p[r] * tr, self.p.gamma / scale, p[r]
         gain, moved = [], []
         for s in kanji:
             k = stem(s, r)
@@ -437,6 +477,7 @@ class _Scorer:
         品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
         """
         T = self.p.temp
+        g = self.gate()   # 話題の近さから決めた学習の強さ（回数に掛ける＝強さの数を割る）
         m = min(v[0] for v in scored.values())
         w = {s: math.exp(-(v[0] - m) / T) for s, v in scored.items()}
         z = sum(w.values())
@@ -468,11 +509,13 @@ class _Scorer:
             # 直前の語が助詞なら、その前の内容語と助詞のあとの記録を重ねる（「を」のあとだけでは とる は「取る」が多いが、
             # 「写真を」のあとなら「撮る」、のように。直前の語の記録の代わりにすると、回数の少ない記録で強い記録を薄めてしまう）
             cnt = BaseModel.count
-            if not (self.user and self.user.uni.get(r)):
+            # 話題が遠くて学習が弱いとき（g < gate_base）は、あなたの記録がある所でも使う
+            mine = None if g < self.p.gate_base else self.user
+            if not (mine and mine.uni.get(r)):
                 c = self.base.uni.get(r)
                 if c:
                     update(lambda s, cls: cnt(c, s, cls), self.p.base_alpha, self.p.base_cap, '')
-            has_bi = bool(self.user and self.user.bi.get((prev_surface, r)))
+            has_bi = bool(mine and mine.bi.get((prev_surface, r)))
             if prev_surface and prev_surface != BOS and not has_bi:
                 c = self.base.bi.get((prev_surface, r))
                 if c:
@@ -486,13 +529,15 @@ class _Scorer:
                         keys = (ab, b)
         if self.user:
             # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
-            self.notation(r, scored, elig, p, why)
+            gs = g if self.p.gate_style else 1.0
+            if gs > 0.0:
+                self.notation(r, scored, elig, p, why, gs)
             u = self.user.uni.get(r)
-            if u:
-                update(lambda s, cls: u.get((s, cls), 0), self.p.alpha, math.inf, '頻度')
-            b = self.user.bi.get((prev_surface, r)) if prev_surface else None
+            if u and g > 0.0:
+                update(lambda s, cls: u.get((s, cls), 0), self.p.alpha / g, math.inf, '頻度')
+            b = self.user.bi.get((prev_surface, r)) if prev_surface and g > 0.0 else None
             if b:
-                update(lambda s, cls: b.get((s, cls), 0), self.p.beta, math.inf, f'「{prev_surface}」のあと')
+                update(lambda s, cls: b.get((s, cls), 0), self.p.beta / g, math.inf, f'「{prev_surface}」のあと')
         keyed = {}
         if self.ctx:
             keyed = {s: word_key(s) for s in elig}
@@ -715,6 +760,18 @@ class Converter:
         self.params = params or Params()
         self.base = base
         self.lm = lm     # 文字の言語モデル（文全体を選び直すのに使う）
+        self._conn_adj = None
+
+    def _conn(self):
+        """語どうしのつながりのコスト conn[右 ID, 左 ID]。数のすぐあとに助数詞が続くなら num_ctr を引く（engine.rs の link）。"""
+        b = self.params.num_ctr
+        if not b:
+            return self.sys.conn
+        if self._conn_adj is None or self._conn_adj[0] != b:
+            c = self.sys.conn.copy()
+            c[np.ix_(self.sys.num_ids, self.sys.ctr_ids)] -= b
+            self._conn_adj = (b, c)
+        return self._conn_adj[1]
 
     def _active_lm(self) -> Optional[CharLm]:
         p = self.params
@@ -752,6 +809,8 @@ class Converter:
                     sc.set_local(local)
                 next_lid = lid[path[k + 1]] if k + 1 < len(path) else 0
                 cands = self._candidates(sc, rd[nd], prev_rid, prev_surface, prev2, next_lid)
+                if k + 1 < len(path):
+                    self._lift_numbers(sc, cands, rd[nd], lid[nd], rd[path[k + 1]], next_lid)
                 segs.append(Segment(rd[nd], cands[0].surface, cands[:n_keep]))
                 prev_rid, prev_surface, prev2 = cands[0].rid, cands[0].surface, prev_surface
             if ps == 0 and passes == 2:
@@ -760,12 +819,13 @@ class Converter:
                         for sg in segs]
         if lm:
             eos = reading.endswith(('。', '！', '？', '!', '?'))
-            self._choose_sentence(lm, sc.user, segs, at_bos, eos)
+            self._choose_sentence(lm, sc.user, segs, at_bos, eos, sc.gate())
             for sg in segs:
                 del sg.candidates[n_candidates:]
         return segs
 
-    def _choose_sentence(self, lm: CharLm, user: Optional[UserModel], segs: list, bos: bool, eos: bool) -> None:
+    def _choose_sentence(self, lm: CharLm, user: Optional[UserModel], segs: list, bos: bool, eos: bool,
+                         gate: float = 1.0) -> None:
         """文全体の選び直し（engine.rs の choose_sentence と同じ）。区切りごとの上位の候補の組み合わせから、
         文字の言語モデルで文全体を見ていちばん良いものを選び、選んだ候補を各区切りの 1 位にする。"""
         p = self.params
@@ -779,7 +839,7 @@ class Converter:
             for v, picks, hist in hyps:
                 for j, c in enumerate(cands):
                     h, lp = lm.extend(hist, c.surface)
-                    chg = 0.0 if j == 0 else (p.lm_change + p.lm_user if known[0] else p.lm_change)
+                    chg = 0.0 if j == 0 else (p.lm_change + p.lm_user * gate if known[0] else p.lm_change)
                     x = v - (c.score - m) / p.temp + p.lm_w * (lp * LN_10) + p.lm_char * len(c.surface) - chg
                     nxt.append((x, picks + [j], h))
             nxt.sort(key=lambda t: -t[0])
@@ -800,7 +860,7 @@ class Converter:
     def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS, start: bool = True):
         """1 段目：辞書のコストで区切り方を決める（ビタビ法）。start：読みが文の頭から始まるか（split_prev）。"""
         n = len(reading)
-        conn = self.sys.conn
+        conn = self._conn()
         rd, sf, lid, rid, cost, end = [''], [prev_word], [0], [0], [0.0], [0]   # 0 番は文頭
         starts: list[list[int]] = [[] for _ in range(n)]
         for i in range(n):
@@ -859,7 +919,7 @@ class Converter:
     def _candidates(self, sc: _Scorer, r: str, prev_rid: int, prev_surface: str, prev2: str,
                     next_lid: int) -> list[Candidate]:
         """2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。"""
-        conn = self.sys.conn
+        conn = self._conn()
         scored: dict[str, tuple] = {}
         for s, l_, r_, c_ in sc.all_entries(r):
             v = c_ + conn[prev_rid, l_] + conn[r_, next_lid]
@@ -875,6 +935,27 @@ class Converter:
         # 直前の語が助詞なら、その前の語も見る（基礎の記録）。文の頭・数字の印は語ではないので見ない
         p_word = self.sys.cls[prev_rid] == 'P' and prev2 not in (BOS, NUM)
         return sc.rerank(r, scored, prev_surface, prev2 if p_word else '')
+
+    def _lift_numbers(self, sc: _Scorer, cands: list, r: str, lid: int, next_r: str, next_lid: int) -> None:
+        """2 段目：次の区切りが助数詞になれるとき、数の候補の値から num_pin を引いて並べ直す（engine.rs の lift_numbers）。
+        見るのは、1 段目でこの区切りが助詞・助動詞でなく、次の区切りが名詞か接尾語で、その読みに漢字の助数詞があるときだけ。"""
+        p, sy = self.params, self.sys
+        if (not p.num_pin or sy.cls[lid] in ('P', 'AUX') or sy.cls[next_lid] not in ('N', 'SUF')
+                or not any(sy.ctr[e[1]] and has_kanji(e[0]) for e in sc.all_entries(next_r))):
+            return
+        # 数の項目がある表記（一 には人名の項目もある）。右 ID を数のものにする
+        ents = sc.all_entries(r)
+        hit = False
+        for c in cands:
+            e = next((e for e in ents if e[0] == c.surface and sy.num[e[1]]), None)
+            if e is not None:
+                c.score -= p.num_pin
+                c.rid = e[2]
+                c.cls = sy.cls[e[1]]
+                c.why = c.why + '・助数詞の前' if c.why else '助数詞の前'
+                hit = True
+        if hit:
+            cands.sort(key=lambda c: c.score)
 
     def convert_text(self, reading: str, ctx: Optional[Context] = None, prev: str = BOS) -> str:
         return ''.join(s.surface for s in self.convert(reading, ctx, n_candidates=1, prev=prev))

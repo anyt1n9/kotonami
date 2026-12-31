@@ -262,6 +262,7 @@ impl Session<'_> {
 fn main() -> Result<()> {
     let (mut learn_paths, mut model, mut use_base, mut learn) = (Vec::new(), None, true, true);
     let (mut no_zenz, mut no_gpt) = (false, false);
+    let mut params = Params::default();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -273,8 +274,13 @@ fn main() -> Result<()> {
             "--no-zenz" => no_zenz = true,
             "--no-gpt" => no_gpt = true,
             "--no-learn" => learn = false,
+            "--params" => {
+                // 設定の一部を JSON で変える（試すとき用。例：--params '{"num_pin": 3000}'）
+                let j = it.next().context("--params のあとに JSON がありません")?;
+                params = serde_json::from_str(&j).context("--params の JSON が読めません")?;
+            }
             "-h" | "--help" => {
-                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-gpt] [--no-learn]\n{HELP}");
+                println!("使い方：kotonami-try [--learn 文章かフォルダ …] [--model 学習.json] [--no-base] [--no-zenz] [--no-gpt] [--no-learn] [--params JSON]\n{HELP}");
                 return Ok(());
             }
             s => bail!("知らない引数です：{s}（--help で使い方）"),
@@ -348,7 +354,7 @@ fn main() -> Result<()> {
         gpt: gpt.as_ref(),
         analyzer,
         user,
-        params: Params::default(),
+        params,
         learn,
         para: String::new(),
         pending: None,

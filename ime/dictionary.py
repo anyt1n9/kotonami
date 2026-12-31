@@ -51,6 +51,11 @@ class SystemDictionary:
         self.major = [p.split(',', 1)[0] for p in self.pos_names]
         from .analyze import ipadic_class
         self.cls = [ipadic_class(p) for p in self.pos_names]
+        # 数（一・二・十・百 など）と助数詞（匹・頭・台・回 など）の品詞
+        self.num = [p.startswith('名詞,数,') and '区切り文字' not in p for p in self.pos_names]
+        self.ctr = [p.startswith('名詞,接尾,助数詞,') for p in self.pos_names]
+        self.num_ids = [i for i, x in enumerate(self.num) if x]
+        self.ctr_ids = [i for i, x in enumerate(self.ctr) if x]
         self.max_key_len = 24
         self._sorted = sorted(self.entries)
 

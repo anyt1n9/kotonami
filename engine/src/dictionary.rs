@@ -61,6 +61,10 @@ pub struct SystemDictionary {
     pub cls: Vec<Cls>,
     /// 「名詞,一般」の ID（辞書にない語に使う）
     pub noun_id: u16,
+    /// 数の品詞か（名詞,数。一・二・十・百 など）
+    pub num: Vec<bool>,
+    /// 助数詞の品詞か（名詞,接尾,助数詞。匹・頭・台・回 など）
+    pub ctr: Vec<bool>,
     /// 網（ラティス）で 1 語として見る読みの長さの上限
     pub max_key_len: usize,
 }
@@ -84,6 +88,8 @@ impl SystemDictionary {
             major: Vec::new(),
             cls: Vec::new(),
             noun_id: 0,
+            num: vec![false],
+            ctr: vec![false],
             max_key_len: 24,
         }
     }
@@ -171,8 +177,23 @@ impl SystemDictionary {
                 as u16;
         let major = pos_names.iter().map(|p| p.split(',').next().unwrap_or("").to_string()).collect();
         let cls = pos_names.iter().map(|p| ipadic_class(p)).collect();
+        let num = pos_names.iter().map(|p| p.starts_with("名詞,数,") && !p.contains("区切り文字")).collect();
+        let ctr = pos_names.iter().map(|p| p.starts_with("名詞,接尾,助数詞,")).collect();
 
-        Ok(SystemDictionary { pool, readings, entries, conn, n_ids, pos_names, major, cls, noun_id, max_key_len: 24 })
+        Ok(SystemDictionary {
+            pool,
+            readings,
+            entries,
+            conn,
+            n_ids,
+            pos_names,
+            major,
+            cls,
+            noun_id,
+            num,
+            ctr,
+            max_key_len: 24,
+        })
     }
 
     fn reading_str(&self, r: &ReadingRec) -> &str {
