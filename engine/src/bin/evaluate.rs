@@ -20,6 +20,8 @@
 //! --reverse：学ぶとき（--train・打ちながら学ぶ）と文脈を作るときに、形態素解析の代わりに辞書を表記から引いて読みをつける
 //! （ブラウザ版と同じ。テストの文章の読みは、いつも形態素解析で作る）。
 //! --variants：正解と同じ語の書き分けだけが違う結果（分かる・わかる、子供・子ども）も正解にした割合を「書き分けを許す」に出す。
+//! --typed：--train のファイルを、読ませる（ファイルごとに 1 つの文書）のではなく、打ちながら学んだものとして学ぶ
+//! （1 行ずつ、その行までの空の行で区切った段落の文脈で「打った文章」に振り分ける。試し打ち・ブラウザ版で打ったときと同じ）。
 
 use std::fs;
 use std::io::Write;
@@ -29,9 +31,10 @@ use anyhow::{bail, Context as _, Result};
 use kotonami_engine::analyze::Analyzer;
 use kotonami_engine::base::BaseModel;
 use kotonami_engine::dictionary::SystemDictionary;
-use kotonami_engine::engine::Params;
+use kotonami_engine::engine::{Context, Converter, Params};
 use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::reverse::Reader;
+use kotonami_engine::text::{last_chars, splitlines, strip};
 use kotonami_engine::user_model::{doc_name, UserModel};
 use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
 
@@ -54,6 +57,7 @@ struct Args {
     alts: bool,
     reverse: bool,
     variants: bool,
+    typed: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -61,7 +65,7 @@ fn parse_args() -> Result<Args> {
     let (mut test, mut examples, mut params, mut save_model, mut base) = (None, None, "{}".to_string(), None, None);
     let (mut no_base, mut conds, mut docs, mut whole, mut alts) = (false, "ABCD".to_string(), false, false, false);
     let (mut reverse, mut variants, mut lm, mut no_lm) = (false, false, None, false);
-    let (mut zenz, mut no_zenz, mut zenz_threads) = (None, false, None);
+    let (mut zenz, mut no_zenz, mut zenz_threads, mut typed) = (None, false, None, false);
     let mut it = std::env::args().skip(1).peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -98,6 +102,7 @@ fn parse_args() -> Result<Args> {
             "--alts" => alts = true,
             "--reverse" => reverse = true,
             "--variants" => variants = true,
+            "--typed" => typed = true,
             other => bail!("知らない引数です：{other}"),
         }
     }
@@ -120,7 +125,48 @@ fn parse_args() -> Result<Args> {
         alts,
         reverse,
         variants,
+        typed,
     })
+}
+
+/// 文章を、打ちながら学んだものとして学ぶ（--typed）。空の行で段落に分け、1 行ずつ、段落のその行までを文脈にして
+/// 「打った文章」に振り分けてから学ぶ。
+fn learn_typed(
+    user: &mut UserModel,
+    text: &str,
+    sysdict: &SystemDictionary,
+    analyzer: &mut Analyzer,
+    reader: Option<&Reader>,
+    base: Option<&BaseModel>,
+    params: &Params,
+) {
+    let mut para = String::new();
+    for line in splitlines(text) {
+        if strip(line).is_empty() {
+            para.clear();
+            continue;
+        }
+        para.push_str(line);
+        let ctx_text = last_chars(&para, params.context_chars);
+        let route = {
+            let conv = Converter::new(sysdict, Some(&*user), params.clone()).with_base(base);
+            let ctx = match reader {
+                Some(r) => r.context(ctx_text, params.context_chars),
+                None => Context::from_text(ctx_text, analyzer, params.context_chars),
+            };
+            conv.route_typed(Some(&ctx))
+        };
+        if let Some(r) = route {
+            user.route_typed(r);
+        }
+        match reader {
+            Some(r) => {
+                r.learn_text(user, line);
+            }
+            None => user.learn_text(line, analyzer, sysdict),
+        }
+        para.push('\n');
+    }
 }
 
 fn main() -> Result<()> {
@@ -170,9 +216,22 @@ fn main() -> Result<()> {
     }
     let index = args.reverse.then(|| sysdict.surface_index());
     let reader = index.as_ref().map(|i| Reader::new(&sysdict, i, base.as_ref()));
+    let extra: serde_json::Value = serde_json::from_str(&args.params).context("--params の JSON が読めません")?;
+    let with = |kv: serde_json::Value| -> Result<Params> {
+        let mut m = extra.as_object().cloned().unwrap_or_default();
+        for (k, v) in kv.as_object().unwrap() {
+            m.insert(k.clone(), v.clone());
+        }
+        Ok(serde_json::from_value(serde_json::Value::Object(m))?)
+    };
     let mut user = UserModel::new();
     for p in &args.train {
         let text = fs::read_to_string(p).with_context(|| format!("{} を読めません", p.display()))?;
+        if args.typed {
+            let params = with(serde_json::json!({}))?;
+            learn_typed(&mut user, &text, &sysdict, &mut analyzer, reader.as_ref(), base.as_ref(), &params);
+            continue;
+        }
         user.start_doc(&doc_name(p));
         match &reader {
             Some(r) => {
@@ -187,15 +246,6 @@ fn main() -> Result<()> {
     }
     let test_text = fs::read_to_string(&args.test).with_context(|| format!("{} を読めません", args.test.display()))?;
     eprintln!("学習した量: {}", serde_json::to_string(&user.stats())?);
-
-    let extra: serde_json::Value = serde_json::from_str(&args.params).context("--params の JSON が読めません")?;
-    let with = |kv: serde_json::Value| -> Result<Params> {
-        let mut m = extra.as_object().cloned().unwrap_or_default();
-        for (k, v) in kv.as_object().unwrap() {
-            m.insert(k.clone(), v.clone());
-        }
-        Ok(serde_json::from_value(serde_json::Value::Object(m))?)
-    };
     let test = lines(&test_text, &mut analyzer, args.docs, args.whole, args.alts);
     let mut collect = Collect::new();
     let c = &mut collect;

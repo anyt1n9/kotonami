@@ -313,7 +313,7 @@ pub fn run(
     let (mut n, mut exact, mut chars, mut errs, mut variant) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let t0 = Instant::now();
     for (items, line) in test {
-        {
+        let route = {
             let conv =
                 Converter::new(sysdict, user.as_ref(), params.clone()).with_base(base).with_lm(lm).with_zenz(zenz);
             for it in items {
@@ -341,9 +341,24 @@ pub fn run(
                     e.insert(label.to_string(), out);
                 }
             }
-        }
+            // 打ちながら学ぶとき：この行を入れる「打った文章」を、この行までの文脈で選ぶ
+            match (online, items.first()) {
+                (true, Some(it)) => {
+                    let text = format!("{}{line}", it.context);
+                    let ctx = match reader {
+                        Some(r) => r.context(&text, params.context_chars),
+                        None => Context::from_text(&text, analyzer, params.context_chars),
+                    };
+                    conv.route_typed(Some(&ctx))
+                }
+                _ => None,
+            }
+        };
         if online {
             if let Some(u) = user.as_mut() {
+                if let Some(r) = route {
+                    u.route_typed(r);
+                }
                 match reader {
                     Some(r) => {
                         r.learn_text(u, line);

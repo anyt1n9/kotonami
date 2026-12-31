@@ -38,7 +38,7 @@ from .analyze import Analyzer, has_kanji, is_kanji_or_kata, sentences, skeleton,
 from .base import BaseModel
 from .charlm import BOS as LM_BOS, EOS as LM_EOS, CharLm
 from .dictionary import SystemDictionary
-from .user_model import BOS, MID, NUM, UserModel
+from .user_model import BOS, MID, NUM, TYPED_NEW, UserModel
 
 CONTENT_CLASSES = {'N', 'V', 'ADJ', 'ADV'}
 LN_10 = math.log(10)
@@ -77,6 +77,10 @@ class Params:
     gate_style: bool = False   # 話題の近さを、表記（かなか漢字か）の記録にも掛ける
     docs: bool = True          # 文書ごとの記録（2 つ以上の文書から学んだとき）を、文書ごとの話題の近さで重みづけて使う
     gate_doc_mu: float = 50.0  # 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体の P(語) にどれだけ寄せるか
+    typed_split: bool = True   # 打ちながら学ぶものを、話題ごとの「打った文章」に振り分ける（Converter.route_typed）
+    typed_new: float = 0.5     # 振り分け：いちばん近い「打った文章」の近さがこれより小さければ、新しい「打った文章」を作る
+    typed_max: int = 8         # 振り分け：「打った文章」をいくつまで作るか
+    typed_mu: float = 20.0     # 振り分け：「打った文章」の P(語) を一般の文章の P(語) に寄せる強さ
     margin: float = 4200.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
     base_beta: float = 50.0    # 基礎の直前の語：同上
@@ -227,6 +231,10 @@ class _Scorer:
     def _gate_of(self, key_count, n_units: int, parent) -> float:
         """語の芯ごとの段落の数 key_count（段落の数 n_units）の記録に、いまの文脈がどれだけ近いか。
         parent (key_count, n_units) があれば、P(語) を基礎ではなく parent の P(語)（それ自身は基礎に寄せたもの）に寄せる。"""
+        return self._gate_with(key_count, n_units, parent, self.p.gate_doc_mu if parent else self.p.gate_mu)
+
+    def _gate_with(self, key_count, n_units: int, parent, mu: float) -> float:
+        """_gate_of の本体。mu は、記録の P(語) を寄せる強さ。"""
         p, ctx, b = self.p, self.ctx, self.base
         if ctx is None or b is None:
             return 1.0
@@ -234,7 +242,6 @@ class _Scorer:
         if not p.gate_w or not n_top or not b.units or not ctx.weights:
             return 1.0
         nu, nb = float(n_units), float(b.units)
-        mu = p.gate_doc_mu if parent else p.gate_mu
         sw = sl = 0.0
         for k, w in ctx.weights.items():
             pb = (b.key_units.get(k, 0) + 0.5) / (nb + 1.0)
@@ -1117,6 +1124,24 @@ class Converter:
                 hit = True
         if hit:
             cands.sort(key=lambda c: c.score)
+
+    def route_typed(self, ctx: Optional[Context]):
+        """打ちながら学ぶ文章を入れる「打った文章」を、話題の近さで選ぶ（engine.rs の route_typed と同じ）。
+        番号（その「打った文章」）か TYPED_NEW（新しい「打った文章」）。振り分けないなら None。"""
+        u = self.user
+        if u is None or not self.params.typed_split:
+            return None
+        sc = _Scorer(self, ctx)
+        typed = u.typed_docs()
+        best = None
+        for i in typed:
+            d = u.docs[i][1]
+            g = sc._gate_with(d.key_count, d.n_units, None, self.params.typed_mu)
+            if best is None or g > best[1]:
+                best = (i, g)
+        if best is not None and (best[1] >= self.params.typed_new or len(typed) >= self.params.typed_max):
+            return best[0]
+        return TYPED_NEW
 
     def convert_text(self, reading: str, ctx: Optional[Context] = None, prev: str = BOS) -> str:
         return ''.join(s.surface for s in self.convert(reading, ctx, n_candidates=1, prev=prev))

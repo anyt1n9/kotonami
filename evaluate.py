@@ -13,8 +13,9 @@
 文字の言語モデル（文全体を選び直す）は data/base/charlm.bin があれば使う（--lm で別のファイル、--no-lm で使わない）。
 
 使い方：python evaluate.py --train a.md b.md --test c.md [--base 基礎.tsv | --no-base] [--lm 言語モデル.bin | --no-lm]
-                           [--conds AB] [--docs] [--whole] [--alts]
+                           [--conds AB] [--docs] [--whole] [--alts] [--typed]
   --docs：テストの文章を空の行で別の文書に分ける（前の文書の文章を文脈にしない）
+  --typed：--train のファイルを、打ちながら学んだものとして学ぶ（1 行ずつ「打った文章」に振り分ける）
   --whole：句読点で分けず、1 文ずつ変換して確かめる（文を打ち終えてから変換するとき）
   --alts：テストの文章の「{聞|聴}いて」のような印を読み、どの書き方でも正解にする
 """
@@ -172,6 +173,23 @@ def load_lm(path: str = '', no_lm: bool = False):
     return None
 
 
+def learn_typed(user, text, sysdict, analyzer, base, params, lm=None) -> None:
+    """文章を、打ちながら学んだものとして学ぶ（--typed）。空の行で段落に分け、1 行ずつ、段落のその行までを文脈にして
+    「打った文章」に振り分けてから学ぶ（evaluate.rs の learn_typed と同じ）。"""
+    conv = Converter(sysdict, user, params, base, lm)
+    para = ''
+    for line in text.splitlines():
+        if not line.strip():
+            para = ''
+            continue
+        para += line
+        route = conv.route_typed(Context.from_text(para[-params.context_chars:], analyzer, params.context_chars))
+        if route is not None:
+            user.route_typed(route)
+        user.learn_text(line, analyzer, sysdict)
+        para += '\n'
+
+
 def run(sysdict, analyzer, base, start, test_text, params, online, label, collect=None, docs=False, whole=False,
         alts=False, lm=None):
     """start：学習を始める時点のあなたの記録（D では写しに書き足していく）。"""
@@ -194,6 +212,11 @@ def run(sysdict, analyzer, base, start, test_text, params, online, label, collec
                     d['許す'] = '／'.join(vs)
                 d[label] = out
         if online and user is not None:
+            # この行を入れる「打った文章」を、この行までの文脈で選ぶ
+            if items:
+                route = conv.route_typed(Context.from_text(items[0][2] + line, analyzer, params.context_chars))
+                if route is not None:
+                    user.route_typed(route)
             user.learn_text(line, analyzer, sysdict)
     dt = time.time() - t0
     return {'条件': label, '句の数': n, '完全一致': round(100 * exact / n, 1),
@@ -214,6 +237,7 @@ def main() -> None:
     ap.add_argument('--docs', action='store_true', help='テストの文章を空の行で別の文書に分ける')
     ap.add_argument('--whole', action='store_true', help='句読点で分けず、1 文ずつ変換して確かめる')
     ap.add_argument('--alts', action='store_true', help='「{聞|聴}いて」のような印を読み、どの書き方でも正解にする')
+    ap.add_argument('--typed', action='store_true', help='--train のファイルを、打ちながら学んだものとして学ぶ')
     args = ap.parse_args()
 
     analyzer = Analyzer()
@@ -227,9 +251,14 @@ def main() -> None:
     lm = load_lm(args.lm, args.no_lm)
     if lm is None:
         print('文字の言語モデル：使わない', file=sys.stderr)
+    extra = json.loads(args.params)
+    P = lambda **kw: Params(**{**extra, **kw})
     user = UserModel()
     for path in args.train:
         with open(path, encoding='utf-8') as f:
+            if args.typed:
+                learn_typed(user, f.read(), sysdict, analyzer, base, P(), lm)
+                continue
             user.start_doc(os.path.basename(path))  # ファイルごとに 1 つの文書
             user.learn_text(f.read(), analyzer, sysdict)
             user.end_doc()
@@ -237,8 +266,6 @@ def main() -> None:
         test_text = f.read()
     print('学習した量:', json.dumps(user.stats(), ensure_ascii=False), file=sys.stderr)
 
-    extra = json.loads(args.params)
-    P = lambda **kw: Params(**{**extra, **kw})
     collect: dict = {}
     # 条件：(印, 名前, あなたの記録（None は使わない・False は空の記録・True は学習した記録）, 変える値, 打ちながら学ぶ)
     conds = [

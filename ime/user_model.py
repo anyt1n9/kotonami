@@ -27,8 +27,17 @@ BOS = '<BOS>'
 NUM = '<NUM>'
 # 文の途中（直前が語・閉じ括弧・読点など）。記録を引くときは <BOS> と同じに扱い、文の頭でだけ効かせることには使わない
 MID = '<MID>'
-TYPED_DOC = '打った文章'  # 打ちながら学んだものを入れる文書の名前
+TYPED_DOC = '打った文章'  # 打ちながら学んだものを入れる文書の名前（2 つ目からは「打った文章 2」のように番号をつける）
+TYPED_NEW = 'new'  # route_typed：新しい「打った文章」を作る
 EARLIER_DOC = '前の記録'  # 文書を分ける前に学んでいたものを入れる文書の名前
+def is_typed_doc(name: str) -> bool:
+    """打ちながら学んだものを入れる文書の名前か（user_model.rs の is_typed_doc と同じ）。"""
+    if name == TYPED_DOC:
+        return True
+    n = name[len(TYPED_DOC) + 1:] if name.startswith(TYPED_DOC + ' ') else ''
+    return n.isascii() and n.isdigit()
+
+
 # このあとが文の頭になる文字（改行・文の終わり・開き括弧）
 STARTS_AFTER = '。．.！？!?「『（(【［[〈《〔｛{“‘'
 
@@ -77,6 +86,7 @@ class UserModel:
         self.kana: dict[str, list] = {}  # 読み → [漢字のない語の回数, 漢字のある語をかなで書いた回数]
         self.docs: list[tuple[str, UserModel]] = []  # (文書の名前, その文書の記録)。空なら文書を分けない
         self._cur: int | None = None  # いま学んでいる文書（start_doc から end_doc まで。なければ「打った文章」）
+        self._typed: int | None = None  # 打ちながら学ぶものを入れる「打った文章」（route_typed で選んだもの）
 
     # ---- 学ぶ ---------------------------------------------------------
     def learn_tokens(self, toks_a, toks_c, sysdict) -> list[str]:
@@ -143,6 +153,25 @@ class UserModel:
         d, self._cur = self._cur, None
         if d is not None and self.docs[d][1]._is_blank():
             del self.docs[d]
+            t = self._typed
+            if t is not None:
+                self._typed = None if t == d else (t - 1 if t > d else t)
+
+    def typed_docs(self) -> list[int]:
+        """「打った文章」の番号（docs の中の位置）。"""
+        return [i for i, (name, _) in enumerate(self.docs) if is_typed_doc(name)]
+
+    def route_typed(self, to) -> None:
+        """このあと打ちながら学ぶものを入れる「打った文章」を決める（Converter.route_typed で選ぶ）。
+        TYPED_NEW なら新しい「打った文章」を作る（まだ文書を分けていなくて、学んだものがあれば、それは「前の記録」にする）。"""
+        if to != TYPED_NEW:
+            self._typed = to
+            return
+        if not self.docs and not self._is_blank():
+            self.docs.append((EARLIER_DOC, self._as_part()))
+        k = len(self.typed_docs())
+        self.docs.append((TYPED_DOC if k == 0 else f'{TYPED_DOC} {k + 1}', UserModel()))
+        self._typed = len(self.docs) - 1
 
     def _is_blank(self) -> bool:
         return self.n_units == 0 and not self.uni and not self.bi and not self.words and not self.notation
@@ -156,6 +185,9 @@ class UserModel:
             return None
         if self._cur is not None:
             return self._cur
+        t = self._typed
+        if t is not None and t < len(self.docs) and is_typed_doc(self.docs[t][0]):
+            return t
         for i, (name, _) in enumerate(self.docs):
             if name == TYPED_DOC:
                 return i

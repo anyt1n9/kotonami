@@ -23,7 +23,7 @@ use kotonami_engine::engine::{Candidate, Context, Converter, InputPred, Params, 
 use kotonami_engine::reverse::Reader;
 use kotonami_engine::romaji::{leftover, split_pending, to_kana};
 use kotonami_engine::text::has_kanji;
-use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, UserModel, BOS, NUM};
+use kotonami_engine::user_model::{prev_marker, tokens_of, Confirmed, Typed, UserModel, BOS, NUM};
 use kotonami_engine::zenz::{Format, Zenz};
 use serde_json::{json, Value};
 
@@ -54,6 +54,8 @@ struct Chunk {
     /// 話題の手がかり（語の芯）
     keys: Vec<String>,
     learned: bool,
+    /// 学んだ「打った文章」（取り消して学び直すときに、同じものに入れる）
+    route: Option<Typed>,
 }
 
 #[derive(Default)]
@@ -224,17 +226,25 @@ impl State {
 
     /// この段落で確定した語から、文脈（話題の手がかりと、その位置）を作る。
     fn context(&self) -> Context {
-        let n: i64 = self.para.iter().map(|c| c.text.chars().count() as i64).sum();
+        self.context_with(None)
+    }
+
+    /// context に、まだ段落に足していない確定（表記と語の芯）を足したもの。
+    fn context_with(&self, extra: Option<(&str, &[String])>) -> Context {
+        let chunks = self.para.iter().map(|c| (c.text.as_str(), c.keys.as_slice())).chain(extra);
+        let n: i64 = chunks.clone().map(|(t, _)| t.chars().count() as i64).sum();
         let from = n - self.params.context_chars as i64;
         let mut keys = Vec::new();
         let mut pos = 0i64;
-        for c in &self.para {
-            pos += c.text.chars().count() as i64;
+        let mut text = String::new();
+        for (t, ks) in chunks {
+            pos += t.chars().count() as i64;
+            text.push_str(t);
             if pos > from {
-                keys.extend(c.keys.iter().map(|k| (k.clone(), pos)));
+                keys.extend(ks.iter().map(|k| (k.clone(), pos)));
             }
         }
-        Context::from_keys(&keys, n).with_text(&self.para_text(), self.params.context_chars)
+        Context::from_keys(&keys, n).with_text(&text, self.params.context_chars)
     }
 
     fn converter(&self) -> Result<Converter<'_>> {
@@ -263,16 +273,25 @@ impl State {
                 .collect()
         };
         let learned = self.learn && !segs.is_empty();
+        let mut route = None;
         if learned {
             if self.snap.is_none() {
                 self.snap = Some(self.user.clone());
+            }
+            // 入れる「打った文章」を、この確定までの段落の文脈で選ぶ
+            route = {
+                let ctx = self.context_with(Some((&text, &keys)));
+                self.converter()?.route_typed(Some(&ctx))
+            };
+            if let Some(r) = route {
+                self.user.route_typed(r);
             }
             let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
             self.user.learn_segments(&conf, sys);
             self.dirty = true;
         }
         drop(conf);
-        self.para.push(Chunk { text, reading, segs, keys, learned });
+        self.para.push(Chunk { text, reading, segs, keys, learned, route });
         Ok(())
     }
 
@@ -297,6 +316,9 @@ impl State {
             self.user = snap.clone();
             let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
             for p in self.para.iter().filter(|p| p.learned) {
+                if let Some(r) = p.route {
+                    self.user.route_typed(r);
+                }
                 let conf: Vec<Confirmed> = p
                     .segs
                     .iter()

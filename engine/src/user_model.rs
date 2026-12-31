@@ -136,6 +136,17 @@ pub struct UserModel {
     pub docs: Vec<DocPart>,
     /// いま学んでいる文書（start_doc から end_doc まで。なければ「打った文章」）
     cur: Option<usize>,
+    /// 打ちながら学ぶものを入れる「打った文章」（route_typed で選んだもの。なければ最初の「打った文章」）
+    typed: Option<usize>,
+}
+
+/// 打ちながら学ぶものを入れる先（route_typed）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// この番号の「打った文章」
+    To(usize),
+    /// 新しい「打った文章」
+    New,
 }
 
 /// 1 つの文書から学んだ記録（m の docs は空）。
@@ -150,8 +161,17 @@ pub fn doc_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// 打ちながら学んだものを入れる文書の名前。
+/// 打ちながら学んだものを入れる文書の名前（2 つ目からは「打った文章 2」のように番号をつける）。
 pub const TYPED_DOC: &str = "打った文章";
+
+/// 打ちながら学んだものを入れる文書の名前か。
+pub fn is_typed_doc(name: &str) -> bool {
+    name == TYPED_DOC
+        || name
+            .strip_prefix(TYPED_DOC)
+            .and_then(|r| r.strip_prefix(' '))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 /// 文書を分ける前に学んでいたものを入れる文書の名前。
 pub const EARLIER_DOC: &str = "前の記録";
 
@@ -405,6 +425,31 @@ impl UserModel {
         if let Some(d) = self.cur.take() {
             if self.docs[d].m.is_blank() {
                 self.docs.remove(d);
+                self.typed = match self.typed {
+                    Some(t) if t == d => None,
+                    Some(t) if t > d => Some(t - 1),
+                    t => t,
+                };
+            }
+        }
+    }
+
+    /// 「打った文章」の番号（docs の中の位置）。
+    pub fn typed_docs(&self) -> Vec<usize> {
+        self.docs.iter().enumerate().filter(|(_, d)| is_typed_doc(&d.name)).map(|(i, _)| i).collect()
+    }
+
+    /// このあと打ちながら学ぶものを入れる「打った文章」を決める（Converter::route_typed で選ぶ）。
+    /// New なら新しい「打った文章」を作る（まだ文書を分けていなくて、学んだものがあれば、それは「前の記録」にする）。
+    pub fn route_typed(&mut self, to: Typed) {
+        match to {
+            Typed::To(i) => self.typed = Some(i),
+            Typed::New => {
+                self.split_earlier();
+                let k = self.typed_docs().len();
+                let name = if k == 0 { TYPED_DOC.to_string() } else { format!("{TYPED_DOC} {}", k + 1) };
+                self.docs.push(DocPart { name, m: UserModel::new() });
+                self.typed = Some(self.docs.len() - 1);
             }
         }
     }
@@ -426,6 +471,7 @@ impl UserModel {
         let mut m = self.clone();
         m.docs.clear();
         m.cur = None;
+        m.typed = None;
         DocPart { name: name.to_string(), m }
     }
 
@@ -436,6 +482,9 @@ impl UserModel {
         }
         if let Some(d) = self.cur {
             return Some(d);
+        }
+        if let Some(t) = self.typed.filter(|&t| self.docs.get(t).is_some_and(|d| is_typed_doc(&d.name))) {
+            return Some(t);
         }
         let d = match self.docs.iter().position(|p| p.name == TYPED_DOC) {
             Some(d) => d,
@@ -525,6 +574,7 @@ impl UserModel {
         self.n_units = 0;
         self.docs.clear();
         self.cur = None;
+        self.typed = None;
     }
 
     // ---- 使う ---------------------------------------------------------
@@ -760,6 +810,7 @@ mod tests {
         m.forget("写真");
         assert!(!m.key_count.contains_key("写真"));
         assert!(m.docs.iter().all(|d| !d.m.key_count.contains_key("写真")));
+        assert!(is_typed_doc(TYPED_DOC) && is_typed_doc("打った文章 2") && !is_typed_doc("打った文章x") && !is_typed_doc("写真.txt"));
         // 分けていない記録は、文書の欄を書かない（前の版の記録と同じ形）
         let mut flat = UserModel::new();
         flat.learn_keys(vec!["熱帯魚".into()]);

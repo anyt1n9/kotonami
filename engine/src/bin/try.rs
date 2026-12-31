@@ -36,7 +36,7 @@ const HELP: &str = "\
   :段落          新しい段落にする（文脈を消す）
   :文            この段落で確定した文章を見る
   :忘れる 表記   覚えたその語の記録を消す（例 :忘れる 観賞）
-  :文書          学んだ文書と、いまの段落の文脈がそれぞれにどれだけ近いか（近い文書の記録ほど強く効く）
+  :文書          学んだ文書（ファイルごと・打った文章は話題ごと）と、いまの段落の文脈がそれぞれにどれだけ近いか
   :保存          学習を保存する（--model をつけたときだけ）
   :終わり        終わる（--model をつけたときは保存する）
   :help          この説明";
@@ -167,6 +167,14 @@ impl Session<'_> {
         if let Some(p) = self.pending.take() {
             let text = p.text();
             if self.learn {
+                // 入れる「打った文章」を、この確定までの段落の文脈で選ぶ
+                let ctx = Context::from_text(&format!("{}{text}", self.para), &mut self.analyzer, self.params.context_chars);
+                let route = Converter::new(self.sysdict, Some(&self.user), self.params.clone())
+                    .with_base(self.base)
+                    .route_typed(Some(&ctx));
+                if let Some(r) = route {
+                    self.user.route_typed(r);
+                }
                 self.user.learn_text(&text, &mut self.analyzer, self.sysdict);
             }
             println!("  確定：{text}");
@@ -178,7 +186,7 @@ impl Session<'_> {
     /// 学んだ文書の一覧と、いまの段落の文脈がそれぞれにどれだけ近いか。
     fn show_docs(&mut self) {
         if self.user.docs.is_empty() {
-            println!("  文書に分けて学んでいません（--learn で学ぶと、ファイルごとに 1 つの文書になります）");
+            println!("  まだ文書がありません（--learn で学ぶとファイルごとに、打って学ぶと話題ごとに文書ができます）");
             return;
         }
         let ctx = Context::from_text(&self.para, &mut self.analyzer, self.params.context_chars);

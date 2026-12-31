@@ -43,7 +43,7 @@ use crate::dictionary::SystemDictionary;
 #[cfg(feature = "sudachi")]
 use crate::text::sentences;
 use crate::text::{has_kanji, is_kanji_or_kata, last_chars, skeleton, stem, to_kata, word_key};
-use crate::user_model::{Counts as UserCounts, DocPart, PairRef, SurfCls, SurfClsRef, UserModel, BOS, MID, NUM};
+use crate::user_model::{Counts as UserCounts, DocPart, PairRef, SurfCls, SurfClsRef, Typed, UserModel, BOS, MID, NUM};
 use crate::zenz::{CharGpt, Zenz};
 
 pub mod predict;
@@ -140,6 +140,14 @@ pub struct Params {
     pub docs: bool,
     /// 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体の P(語) にどれだけ寄せるか（段落の数で。gate_mu と同じ形）
     pub gate_doc_mu: f64,
+    /// 打ちながら学ぶものを、話題ごとの「打った文章」に振り分ける（route_typed）。false なら 1 つの「打った文章」に入れる
+    pub typed_split: bool,
+    /// 振り分け：いちばん近い「打った文章」の近さがこれより小さければ、新しい「打った文章」を作る
+    pub typed_new: f64,
+    /// 振り分け：「打った文章」をいくつまで作るか（それより多くはしないで、いちばん近いものに入れる）
+    pub typed_max: usize,
+    /// 振り分け：「打った文章」の P(語) を一般の文章の P(語) に寄せる強さ（段落の数で。小さいほど、小さい文書でも話題を見分ける）
+    pub typed_mu: f64,
     /// 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     pub margin: f64,
     /// 基礎（一般の文章から学んだ記録）：頻度をどれだけ信じないか（大きいほど辞書寄り）
@@ -277,6 +285,10 @@ impl Default for Params {
             gate_style: false,
             docs: true,
             gate_doc_mu: 50.0,
+            typed_split: true,
+            typed_new: 0.5,
+            typed_max: 8,
+            typed_mu: 20.0,
             margin: 4200.0,
             base_alpha: 200.0,
             base_beta: 50.0,
@@ -640,6 +652,18 @@ impl<'a> Scorer<'a> {
     /// 語の芯ごとの段落の数 key_count（段落の数 n_units）の記録に、いまの文脈がどれだけ近いか（gate の計算）。
     /// parent があれば、P(語) を基礎ではなく parent の P(語)（それ自身は基礎に寄せたもの）に寄せる。
     fn gate_of(&self, key_count: &IndexMap<String, u32>, n_units: u32, parent: Option<(&IndexMap<String, u32>, u32)>) -> f64 {
+        let mu = if parent.is_some() { self.p.gate_doc_mu } else { self.p.gate_mu };
+        self.gate_with(key_count, n_units, parent, mu)
+    }
+
+    /// gate_of の本体。mu は、記録の P(語) を寄せる強さ。
+    fn gate_with(
+        &self,
+        key_count: &IndexMap<String, u32>,
+        n_units: u32,
+        parent: Option<(&IndexMap<String, u32>, u32)>,
+        mu: f64,
+    ) -> f64 {
         let p = self.p;
         let (Some(ctx), Some(b)) = (self.ctx, self.base) else {
             return 1.0;
@@ -657,7 +681,6 @@ impl<'a> Scorer<'a> {
                 None => pb,
             };
             let cu = key_count.get(k.as_str()).copied().unwrap_or(0) as f64;
-            let mu = if parent.is_some() { p.gate_doc_mu } else { p.gate_mu };
             let pu = (cu + mu * prior) / (nu + mu);
             sl += w * (pu / pb).ln();
             sw += w;
@@ -2206,6 +2229,31 @@ impl<'a> Converter<'a> {
         }
     }
 
+    /// 打ちながら学ぶ文章を入れる「打った文章」を、話題の近さで選ぶ（ctx は、その文章を含む、いま打っている段落の文脈）。
+    /// 「打った文章」ごとに、その記録だけで（一般の文章に寄せて）近さを出し、いちばん近いものの近さが typed_new 以上なら
+    /// それに、小さければ新しい「打った文章」に入れる（typed_max まで）。振り分けないなら None（1 つの「打った文章」に入れる）。
+    pub fn route_typed(&self, ctx: Option<&Context>) -> Option<Typed> {
+        let u = self.user?;
+        if !self.params.typed_split {
+            return None;
+        }
+        let sc = Scorer::new(self, ctx);
+        let typed = u.typed_docs();
+        let mut best: Option<(usize, f64)> = None;
+        for &i in &typed {
+            let d = &u.docs[i].m;
+            let g = sc.gate_with(&d.key_count, d.n_units, None, self.params.typed_mu);
+            if best.is_none_or(|(_, b)| g > b) {
+                best = Some((i, g));
+            }
+        }
+        let r = match best {
+            Some((i, g)) if g >= self.params.typed_new || typed.len() >= self.params.typed_max => Typed::To(i),
+            _ => Typed::New,
+        };
+        Some(r)
+    }
+
     // ---- 予測変換（打ちかけの読みから語を出す） ------------------------
 
     /// 打ちかけの読み prefix で始まる語を出す。
@@ -2290,7 +2338,7 @@ mod tests {
     use crate::analyze::Cls;
     use crate::base::{BaseModel, TopicCounts, TopicOpts, TriCounts};
     use crate::dictionary::SystemDictionary;
-    use crate::user_model::{DocPart, Pair, SurfCls, UserModel};
+    use crate::user_model::{DocPart, Pair, SurfCls, Typed, UserModel};
 
     #[test]
     fn particle_pair_backoff() {
@@ -2678,6 +2726,37 @@ mod tests {
         // 文書を分けて使わなければ、2 つの記録は同じ回数なので辞書の順（取っ が安い）
         conv.params.docs = false;
         assert_eq!(top(&conv, &["写真", "撮影"]).1, "取っ");
+    }
+
+    #[test]
+    fn route_typed_by_topic() {
+        let sys = small_dict();
+        let b = topic_base();
+        let route = |user: &UserModel, keys: &[&str], split: bool| {
+            let ks: Vec<(String, i64)> = keys.iter().map(|k| (k.to_string(), 0)).collect();
+            let ctx = super::Context::from_keys(&ks, 0);
+            let mut conv = Converter::new(&sys, Some(user), Params { typed_split: split, ..Params::default() });
+            conv.base = Some(&b);
+            conv.route_typed(Some(&ctx))
+        };
+        let mut user = UserModel::new();
+        // まだ「打った文章」がなければ、新しく作る
+        assert_eq!(route(&user, &["写真", "撮影"], true), Some(Typed::New));
+        user.route_typed(Typed::New);
+        for _ in 0..100 {
+            user.learn_keys(vec!["写真".into(), "撮影".into()]);
+        }
+        // 同じ話題なら同じ「打った文章」に、書いたことのない話題なら新しい「打った文章」に
+        assert_eq!(route(&user, &["写真", "撮影"], true), Some(Typed::To(0)));
+        assert_eq!(route(&user, &["猫", "庭"], true), Some(Typed::New));
+        user.route_typed(Typed::New);
+        user.learn_keys(vec!["猫".into(), "庭".into()]);
+        assert_eq!(user.docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["打った文章", "打った文章 2"]);
+        assert_eq!((user.docs[0].m.n_units, user.docs[1].m.n_units, user.n_units), (100, 1, 101));
+        assert_eq!(route(&user, &["猫", "庭"], true), Some(Typed::To(1)));
+        assert_eq!(route(&user, &["写真", "撮影"], true), Some(Typed::To(0)));
+        // 振り分けないなら None（1 つの「打った文章」に入れる）
+        assert_eq!(route(&user, &["猫", "庭"], false), None);
     }
 
     #[test]
