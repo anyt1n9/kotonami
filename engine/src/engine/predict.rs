@@ -202,8 +202,6 @@ impl<'a> Converter<'a> {
         };
         let p = &self.params;
         let mut sc = Scorer::new(self, ctx);
-        // 話題の近さから決めた学習の強さ（あなたがその表記を選んだ回数の分に掛ける）
-        let gate = sc.gate();
         let starts: Vec<String> = if pending.is_empty() {
             vec![String::new()]
         } else {
@@ -262,6 +260,8 @@ impl<'a> Converter<'a> {
                 let conn = prev_rid.map_or(0.0, |rid| self.link(rid, e.lid) as f64);
                 let freq = if p.pred_freq_w != 0.0 { self.base.map_or(0, |b| b.surface_count(s)) } else { 0 };
                 let user = if used.is_empty() { 0 } else { used.get(s).copied().unwrap_or(0) };
+                // 話題の近さと回数（文書を分けていれば、文書ごとの近さで重みづけたもの）
+                let (gate, un) = if user == 0 { (0.0, 0.0) } else { sc.surface_gate(r, s).unwrap_or((0.0, 0.0)) };
                 let mut cx = 0.0;
                 if let (Some(c), Some(k)) = (sc.ctx, word_key(s)) {
                     cx = p.w_topic * sc.topic(k)
@@ -271,7 +271,7 @@ impl<'a> Converter<'a> {
                 let cheap = -p.pred_cost_w * e.cost / p.temp - p.pred_conn_w * conn / p.temp
                     + p.pred_freq_w * (freq as f64).ln_1p()
                     + p.pred_len_w * extra as f64
-                    + p.pred_user_w * gate * (user as f64).ln_1p()
+                    + p.pred_user_w * gate * un.ln_1p()
                     + cx;
                 let (lp1, t1) = *c1_cache.entry(c1).or_insert_with(|| {
                     let mut b = [0u8; 4];

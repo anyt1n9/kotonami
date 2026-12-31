@@ -276,6 +276,7 @@ function stats() {
   if (!ready) return;
   const r = call({ cmd: 'stats' }), s = r.stats;
   const show = [['覚えた語の延べ数', s['覚えた語の延べ数']], ['読み', s['読みの数']], ['話題の語', s['話題の語']], ['表記の記録', s['表記を覚えた語の芯']]];
+  if (s['文書の数']) show.push(['文書', s['文書の数']]);
   $('stats').innerHTML = show.map(([l, v]) => `<div><b>${Number(v).toLocaleString('ja-JP')}</b>${esc(l)}</div>`).join('');
   $('bUnlearn').disabled = learning || !r.text_undo;
 }
@@ -538,32 +539,42 @@ $('importFile').addEventListener('change', async e => {
 // 自分の文章から学ぶ：行の切れ目で分けて少しずつ渡す（そのあいだも画面が止まらないように）
 const LEARN_CHUNK = 20000, LEARN_MAX = 5000000;
 let learning = false;
+// docs：[文書の名前, 文章] の並び。文書ごとに記録を分けて覚える（いま打っている話題に近い文書の記録ほど強く効く）。
 // 学べたら true
-async function learnFrom(text, label) {
+async function learnFrom(docs, label) {
   if (!ready || learning) return false;
-  if (!text.trim()) { say('学ぶ文章がありません'); return false; }
-  if (text.length > LEARN_MAX) { say(`文章が長すぎます（${LEARN_MAX.toLocaleString('ja-JP')} 字まで）。分けて読ませてください`); return false; }
+  docs = docs.filter(([, t]) => t.trim());
+  if (!docs.length) { say('学ぶ文章がありません'); return false; }
+  const total = docs.reduce((a, [, t]) => a + t.length, 0);
+  if (total > LEARN_MAX) { say(`文章が長すぎます（${LEARN_MAX.toLocaleString('ja-JP')} 字まで）。分けて読ませてください`); return false; }
   let ok = false;
   learning = true;
   $('bLearnText').disabled = $('bUnlearn').disabled = true;
   $('learnFile').disabled = true;
-  let n = 0, done = 0, begin = true, chunk = [], size = 0;
+  let n = 0, done = 0, begin = true, doc = null, chunk = [], size = 0;
   const flush = async () => {
     if (!chunk.length) return;
     if (begin) { say('辞書の索引を作っています…'); await paint(); }
-    n += call({ cmd: 'learn_text', text: chunk.join('\n'), begin }).sentences;
+    const c = { cmd: 'learn_text', text: chunk.join('\n'), begin };
+    if (doc !== null) c.doc = doc;
+    n += call(c).sentences;
     begin = false;
+    doc = null;
     done += size;
     chunk = [];
     size = 0;
-    say(`学んでいます… ${Math.min(100, Math.round(100 * done / text.length))}%`);
+    say(`学んでいます… ${Math.min(100, Math.round(100 * done / total))}%`);
     await paint();
   };
   try {
-    for (const line of text.split(/\r\n|\r|\n/)) {
-      chunk.push(line);
-      size += line.length + 1;
-      if (size >= LEARN_CHUNK) await flush();
+    for (const [name, text] of docs) {
+      await flush();
+      doc = name;
+      for (const line of text.split(/\r\n|\r|\n/)) {
+        chunk.push(line);
+        size += line.length + 1;
+        if (size >= LEARN_CHUNK) await flush();
+      }
     }
     await flush();
     say(`${label}から ${n.toLocaleString('ja-JP')} 文を学びました`);
@@ -571,6 +582,7 @@ async function learnFrom(text, label) {
   } catch (err) {
     say('学べませんでした：' + err.message);
   } finally {
+    try { call({ cmd: 'learn_end' }); } catch (e) { /* まだ読み込みを始めていない */ }
     learning = false;
     $('bLearnText').disabled = false;
     $('learnFile').disabled = false;
@@ -586,7 +598,8 @@ async function readText(f) {
 }
 $('bLearnText').addEventListener('click', async () => {
   const t = $('learnText');
-  if (await learnFrom(t.value, '貼り付けた文章')) t.value = '';
+  const name = `貼り付けた文章（${new Date().toLocaleString('ja-JP')}）`;
+  if (await learnFrom([[name, t.value]], '貼り付けた文章')) t.value = '';
 });
 $('learnFile').addEventListener('change', async e => {
   const fs = [...e.target.files];
@@ -594,7 +607,7 @@ $('learnFile').addEventListener('change', async e => {
   if (!fs.length || !ready) return;
   try {
     const texts = await Promise.all(fs.map(readText));
-    await learnFrom(texts.join('\n'), fs.length === 1 ? `「${fs[0].name}」` : `${fs.length} つのファイル`);
+    await learnFrom(fs.map((f, i) => [f.name, texts[i]]), fs.length === 1 ? `「${fs[0].name}」` : `${fs.length} つのファイル`);
   } catch (err) { say('読み込めませんでした：' + err.message); }
 });
 $('bUnlearn').addEventListener('click', () => {

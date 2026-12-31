@@ -32,7 +32,7 @@ use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::Params;
 use kotonami_engine::eval::{lines, run, Collect};
 use kotonami_engine::reverse::Reader;
-use kotonami_engine::user_model::UserModel;
+use kotonami_engine::user_model::{doc_name, UserModel};
 use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, open_zenz, sudachi_dic, zenz_dir};
 
 struct Args {
@@ -173,12 +173,14 @@ fn main() -> Result<()> {
     let mut user = UserModel::new();
     for p in &args.train {
         let text = fs::read_to_string(p).with_context(|| format!("{} を読めません", p.display()))?;
+        user.start_doc(&doc_name(p));
         match &reader {
             Some(r) => {
                 r.learn_text(&mut user, &text);
             }
             None => user.learn_text(&text, &mut analyzer, &sysdict),
         }
+        user.end_doc();
     }
     if let Some(p) = &args.save_model {
         user.save(p)?;

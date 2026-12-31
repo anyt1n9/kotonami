@@ -20,7 +20,7 @@ use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params, Segment};
 use kotonami_engine::romaji::{leftover, split_pending, to_kana};
-use kotonami_engine::user_model::{prev_marker, UserModel};
+use kotonami_engine::user_model::{doc_name, prev_marker, UserModel};
 use kotonami_engine::zenz::{CharGpt, Zenz};
 use kotonami_engine::{
     base_file, chargpt_dir, charlm_file, data_dir, mozc_dir, open_chargpt, open_charlm, open_zenz, sudachi_dic, zenz_dir,
@@ -36,6 +36,7 @@ const HELP: &str = "\
   :段落          新しい段落にする（文脈を消す）
   :文            この段落で確定した文章を見る
   :忘れる 表記   覚えたその語の記録を消す（例 :忘れる 観賞）
+  :文書          学んだ文書と、いまの段落の文脈がそれぞれにどれだけ近いか（近い文書の記録ほど強く効く）
   :保存          学習を保存する（--model をつけたときだけ）
   :終わり        終わる（--model をつけたときは保存する）
   :help          この説明";
@@ -171,6 +172,25 @@ impl Session<'_> {
             println!("  確定：{text}");
             self.para.push_str(&text);
             self.last_rid = p.segs.last().map(|s| s.candidates[*p.pick.last().unwrap()].rid);
+        }
+    }
+
+    /// 学んだ文書の一覧と、いまの段落の文脈がそれぞれにどれだけ近いか。
+    fn show_docs(&mut self) {
+        if self.user.docs.is_empty() {
+            println!("  文書に分けて学んでいません（--learn で学ぶと、ファイルごとに 1 つの文書になります）");
+            return;
+        }
+        let ctx = Context::from_text(&self.para, &mut self.analyzer, self.params.context_chars);
+        let conv = Converter::new(self.sysdict, Some(&self.user), self.params.clone()).with_base(self.base);
+        let near = conv.doc_closeness(Some(&ctx));
+        for (i, d) in self.user.docs.iter().enumerate() {
+            let words: u64 = d.m.uni.values().flat_map(|c| c.values()).map(|&n| n as u64).sum();
+            let g = near.get(i).map(|g| format!("  近さ {g:.2}")).unwrap_or_default();
+            println!("  {}  段落 {}・語 {words}{g}", d.name, d.m.n_units);
+        }
+        if self.para.is_empty() {
+            println!("  （この段落でまだ何も確定していないので、近さはどれも 1 です）");
         }
     }
 
@@ -327,7 +347,9 @@ fn main() -> Result<()> {
             match fs::read_to_string(f) {
                 Ok(text) => {
                     chars += text.chars().count();
+                    user.start_doc(&doc_name(f));
                     user.learn_text(&text, &mut analyzer, &sysdict);
+                    user.end_doc();
                 }
                 Err(_) => skipped += 1,
             }
@@ -400,6 +422,7 @@ fn main() -> Result<()> {
                     s.last_rid = Some(0);
                     println!("  （新しい段落）");
                 }
+                "文書" | "docs" => s.show_docs(),
                 "忘れる" | "forget" if !arg.is_empty() => {
                     let n = s.user.forget(arg);
                     println!("  「{arg}」の記録を {n} 回分消しました");

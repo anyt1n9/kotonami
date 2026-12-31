@@ -75,6 +75,8 @@ class Params:
     gate_mu: float = 50.0      # 話題の近さ：あなたの記録での語の出やすさを、一般の文章の出やすさに寄せる強さ
     gate_base: float = 0.5     # 話題の近さ：強さがこれより小さければ、あなたの記録がある所でも基礎の記録を使う
     gate_style: bool = False   # 話題の近さを、表記（かなか漢字か）の記録にも掛ける
+    docs: bool = True          # 文書ごとの記録（2 つ以上の文書から学んだとき）を、文書ごとの話題の近さで重みづけて使う
+    gate_doc_mu: float = 50.0  # 文書ごとの話題の近さ：文書の P(語) を、学んだもの全体の P(語) にどれだけ寄せるか
     margin: float = 4200.0     # 2 段目で学習を効かせる候補：その位置のコストが最良から margin 以内のものだけ
     base_alpha: float = 200.0  # 基礎の頻度：辞書をどれだけ信じるか（あなたの記録より大きく＝弱く）
     base_beta: float = 50.0    # 基礎の直前の語：同上
@@ -172,6 +174,20 @@ class Segment:
     candidates: list = field(default_factory=list)
 
 
+def weighted_gate(items) -> tuple[float, float]:
+    """重みづけた記録 [Σ g 回数, Σ g² 回数, 回数] をまとめて (近さ h, 回数 n) にする（engine.rs の weighted_gate）。
+    h = Σ g² 回数 / Σ g 回数、n = Σ g 回数 / h。文書が 1 つ（近さ g）なら h = g、n = 回数。"""
+    e1, e2 = [], []
+    for v in items:
+        e1.append(v[0])
+        e2.append(v[1])
+    s1, s2 = sum(e1), sum(e2)
+    if s1 <= 0:
+        return (0.0, 0.0)
+    h = s2 / s1
+    return (h, s1 / h)
+
+
 class _Scorer:
     """1 回の変換のあいだの、読みごとの候補と話題の計算を覚えておく。"""
 
@@ -192,6 +208,10 @@ class _Scorer:
         self._emb: dict[str, Optional[float]] = {}
         self._ents: dict[str, list] = {}
         self._gate: Optional[float] = None
+        self._gates: Optional[list[float]] = None   # 文書ごとの話題の近さ
+        self._rel: Optional[list[float]] = None     # 文書ごとの、いちばん近い文書と比べた近さ
+        self._uni_w: dict = {}
+        self._bi_w: dict = {}
 
     def gate(self) -> float:
         """話題の近さから決める学習の強さ（0〜1。engine.rs の gate）。文脈の語の芯ごとの log( P_あなた(語) / P_一般(語) ) を
@@ -201,21 +221,109 @@ class _Scorer:
         return self._gate
 
     def _compute_gate(self) -> float:
-        p, u, ctx, b = self.p, self.user, self.ctx, self.base
-        if u is None or ctx is None or b is None:
+        u = self.user
+        return 1.0 if u is None else self._gate_of(u.key_count, u.n_units, None)
+
+    def _gate_of(self, key_count, n_units: int, parent) -> float:
+        """語の芯ごとの段落の数 key_count（段落の数 n_units）の記録に、いまの文脈がどれだけ近いか。
+        parent (key_count, n_units) があれば、P(語) を基礎ではなく parent の P(語)（それ自身は基礎に寄せたもの）に寄せる。"""
+        p, ctx, b = self.p, self.ctx, self.base
+        if ctx is None or b is None:
             return 1.0
-        if not p.gate_w or not u.n_units or not b.units or not ctx.weights:
+        n_top = parent[1] if parent else n_units
+        if not p.gate_w or not n_top or not b.units or not ctx.weights:
             return 1.0
-        nu, nb = float(u.n_units), float(b.units)
+        nu, nb = float(n_units), float(b.units)
+        mu = p.gate_doc_mu if parent else p.gate_mu
         sw = sl = 0.0
         for k, w in ctx.weights.items():
             pb = (b.key_units.get(k, 0) + 0.5) / (nb + 1.0)
-            cu = float(u.key_count.get(k, 0))
-            pu = (cu + p.gate_mu * pb) / (nu + p.gate_mu)
+            prior = (parent[0].get(k, 0) + p.gate_mu * pb) / (parent[1] + p.gate_mu) if parent else pb
+            cu = float(key_count.get(k, 0))
+            pu = (cu + mu * prior) / (nu + mu)
             sl += w * math.log(pu / pb)
             sw += w
         f = sl / sw
         return 1.0 / (1.0 + math.exp(-p.gate_w * (f - p.gate_mid)))
+
+    # ---- 文書ごとの記録（engine.rs の Scorer と同じ） ------------------
+    def multi(self) -> bool:
+        """あなたの記録が 2 つ以上の文書に分かれているか。"""
+        return self.p.docs and self.user is not None and len(self.user.docs) >= 2
+
+    def doc_gates(self) -> list[float]:
+        """文書ごとの話題の近さ（文書の P(語) は、学んだもの全体の P(語) に寄せる）。"""
+        if self._gates is None:
+            u = self.c.user
+            self._gates = ([self._gate_of(m.key_count, m.n_units, (u.key_count, u.n_units)) for _, m in u.docs]
+                           if u is not None else [])
+        return self._gates
+
+    def rel_gates(self) -> Optional[list[float]]:
+        """文書ごとの、いちばん近い文書と比べた近さ：1 − (いちばん大きい g − その文書の g)。表記と話題の記録に使う。"""
+        u = self.c.user
+        if not (self.p.docs and u is not None and len(u.docs) >= 2):
+            return None
+        if self._rel is None:
+            g = self.doc_gates()
+            top = 0.0
+            for x in g:
+                top = max(top, x)
+            self._rel = [1.0 - (top - x) for x in g]
+        return self._rel
+
+    def _weigh(self, total, pick) -> Optional[dict]:
+        """文書ごとの近さ g で重みづけた記録：(表記, 分類) → [Σ g 回数, Σ g² 回数, 回数]（文書を分けていなければ None）。"""
+        if not self.multi():
+            return None
+        gates = self.doc_gates()
+        w = {k: [0.0, 0.0, n] for k, n in total.items()}
+        for (_, d), g in zip(self.user.docs, gates):
+            if g == 0.0:
+                continue
+            c = pick(d)
+            if c:
+                for k, n in c.items():
+                    e = w.get(k)
+                    if e is not None:
+                        e[0] += g * n
+                        e[1] += g * g * n
+        return w
+
+    def uni_w(self, r: str) -> Optional[dict]:
+        if r not in self._uni_w:
+            total = self.user.uni.get(r) if self.user else None
+            self._uni_w[r] = self._weigh(total, lambda d: d.uni.get(r)) if total is not None else None
+        return self._uni_w[r]
+
+    def bi_w(self, prev: str, r: str) -> Optional[dict]:
+        key = (prev, r)
+        if key not in self._bi_w:
+            total = self.user.bi.get(key) if self.user else None
+            self._bi_w[key] = self._weigh(total, lambda d: d.bi.get(key)) if total is not None else None
+        return self._bi_w[key]
+
+    def surface_gate(self, r: str, surface: str):
+        """あなたがこの読みでこの表記を選んだ記録があれば (近さ, 回数)。なければ None。"""
+        if self.user is None:
+            return None
+        raw = self.user.surfaces(r).get(surface, 0)
+        if not raw:
+            return None
+        if not self.multi():
+            return (self.gate(), float(raw))
+        w = self.uni_w(r)
+        if w is None:
+            return None
+        return weighted_gate(v for k, v in w.items() if k[0] == surface)
+
+    def known_tops(self, segs) -> list:
+        """区切りごとの 1 位の候補が、あなたの記録にある書き方なら、その記録の話題の近さ。"""
+        out = []
+        for sg in segs:
+            x = self.surface_gate(sg.reading, sg.candidates[0].surface) if sg.candidates else None
+            out.append(x[0] if x else None)
+        return out
 
     def all_entries(self, r: str) -> list:
         if r in self._ents:
@@ -259,19 +367,30 @@ class _Scorer:
                                                        if e[0] in used or e[0] in mine]
             # よく使う内容語（2 文字以上の読み）だけ、区切り方にも少し効かせる（上限つき）
             u = self.user.uni.get(r)
-            g = self.gate()   # 話題の近さから決めた学習の強さを掛ける
-            if u and len(r) >= 2 and self.p.seg_w and g > 0.0:
+            g = self.gate()   # 話題の近さから決めた学習の強さを掛ける（文書を分けていれば、その記録の近さ）
+            wu = self.uni_w(r)
+            if u and len(r) >= 2 and self.p.seg_w:
                 # seg_span なら、この読みで使った内容語の回数の合計で、内容語の候補をみな同じだけ上げる（区切り方だけに効かせる）
-                span = sum(n for (_, c), n in u.items() if c in CONTENT_CLASSES) if self.p.seg_span else 0
+                # (近さ, 回数)
+                if not self.p.seg_span:
+                    span = (0.0, 0.0)
+                elif wu is not None:
+                    span = weighted_gate(v for (_, c), v in wu.items() if c in CONTENT_CLASSES)
+                else:
+                    span = (g, float(sum(n for (_, c), n in u.items() if c in CONTENT_CLASSES)))
                 out = []
                 for s, l_, r_, c_ in ents:
                     cls = self.c.sys.cls[l_]
                     if cls not in CONTENT_CLASSES:
-                        n = 0
+                        h, n = 0.0, 0.0
+                    elif self.p.seg_span:
+                        h, n = span
+                    elif wu is not None:
+                        h, n = weighted_gate([wu[(s, cls)]] if (s, cls) in wu else [])
                     else:
-                        n = span if self.p.seg_span else u.get((s, cls), 0)
-                    if n:
-                        c_ = c_ - g * min(self.p.seg_cap, self.p.seg_w * math.log1p(n))
+                        h, n = g, float(u.get((s, cls), 0))
+                    if n != 0.0 and h > 0.0:
+                        c_ = c_ - h * min(self.p.seg_cap, self.p.seg_w * math.log1p(n))
                     out.append((s, l_, r_, c_))
                 ents = out
         elif len(ents) > self.p.lattice_limit:
@@ -369,14 +488,24 @@ class _Scorer:
             u = self.c.user
             if u is None:  # 基礎の話題だけで文脈を使うとき
                 return 0.0
-            n = max(u.n_units, 1)
-            ks = u.key_count.get(key, 0)
+            # 文書を分けていれば、段落の数と一緒に出た数を、文書ごとのいちばん近い文書と比べた近さで重みづけて数える
+            rel = self.rel_gates()
+
+            def tot(get) -> float:
+                if rel is None:
+                    return float(get(u))
+                return sum(x * get(m) for (_, m), x in zip(u.docs, rel))
+
+            n = float(max(u.n_units, 1)) if rel is None else tot(lambda m: m.n_units)
+            ks = tot(lambda m: m.key_count.get(key, 0)) if key in u.key_count else 0.0
             vals = []
-            if ks:
+            if ks > 0 and n > 0:
                 for ck, w in self.context_words():
-                    kw = u.key_count.get(ck, 0)
-                    c = u.cooc[ck].get(key, 0) if ck in u.cooc else 0
-                    if ck == key or not kw or not c:
+                    if ck == key or not (ck in u.key_count and ck in u.cooc and key in u.cooc[ck]):
+                        continue
+                    kw = tot(lambda m: m.key_count.get(ck, 0))
+                    c = tot(lambda m: m.cooc[ck].get(key, 0) if ck in m.cooc else 0)
+                    if kw <= 0 or c <= 0:
                         continue
                     pw = kw / n
                     lr = math.log((c + self.p.mu * pw) / (ks + self.p.mu) / pw)
@@ -428,7 +557,8 @@ class _Scorer:
             self._emb[key] = v
         return self._emb[key]
 
-    def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict, scale: float = 1.0) -> None:
+    def notation(self, r: str, scored: dict, elig: list, p: dict, why: dict, scale: float = 1.0,
+                 rel: Optional[list[float]] = None) -> None:
         """表記：ひらがなの候補と漢字の候補のあいだで確率を移す（scale は記録の回数に掛ける数。話題の近さ）。
 
         漢字の候補ごとに、その語の芯（付い → 付・つ、その時 → 時・とき）をあなたがかなと漢字のどちらで書いてきたかで分ける。
@@ -441,20 +571,37 @@ class _Scorer:
         tot = sum(p[s] for s in kanji)
         if tot <= 0:
             return
-        only, kl = self.user.kana.get(r, (0, 0))
+        user = self.user
+
+        def weigh(get):
+            """(重みづけた 2 つの回数, 重みづける前の 2 つの回数)。rel があれば文書ごとの近さで重みづける。"""
+            ev = get(user)
+            if not ev:
+                return None
+            if rel is None:
+                return (float(ev[0]), float(ev[1])), (ev[0], ev[1])
+            x, y = [], []
+            for (_, m), wt in zip(user.docs, rel):
+                dv = get(m)
+                if dv:
+                    x.append(wt * dv[0])
+                    y.append(wt * dv[1])
+            return (sum(x), sum(y)), (ev[0], ev[1])
+
+        only, kl = (weigh(lambda m: m.kana.get(r)) or ((0.0, 0.0), (0, 0)))[0]
         eps = self.p.kana_eps / scale
         tr = (kl + eps) / (only + kl + eps)
         pk, g, pk_before = p[r] * tr, self.p.gamma / scale, p[r]
         gain, moved = [], []
         for s in kanji:
             k = stem(s, r)
-            ev = self.user.notation.get(k) if k else None
+            ev = weigh(lambda m: m.notation.get(k)) if k else None
             if not ev:
                 continue
-            a, b = ev
+            (af, bf), (a, b) = ev
             share = pk * p[s] / tot  # この語をかなで書いたものと見る、ひらがなの候補の確率
             m = p[s] + share
-            new = m * (b + g * p[s] / m) / (a + b + g)
+            new = m * (bf + g * p[s] / m) / (af + bf + g)
             gain.append(m - new - share)
             moved.append((s, a, b, p[s]))
             p[s] = new
@@ -477,7 +624,13 @@ class _Scorer:
         品詞が合わない候補（「来たら」の位置の名詞「黄」など）は、何度使った語でも上げない。
         """
         T = self.p.temp
-        g = self.gate()   # 話題の近さから決めた学習の強さ（回数に掛ける＝強さの数を割る）
+        # 話題の近さから決めた学習の強さ（回数に掛ける＝強さの数を割る）。文書を分けていれば、文書ごとの近さで
+        # 重みづけた回数を使い、強さの数はそのまま（あなたの記録を使うかどうかは、その記録の近さで決める）
+        g = self.gate()
+        wu = self.uni_w(r)
+        wb = self.bi_w(prev_surface, r) if prev_surface else None
+        gu = weighted_gate(wu.values())[0] if wu is not None else g
+        gb = weighted_gate(wb.values())[0] if wb is not None else g
         m = min(v[0] for v in scored.values())
         w = {s: math.exp(-(v[0] - m) / T) for s, v in scored.items()}
         z = sum(w.values())
@@ -486,20 +639,24 @@ class _Scorer:
         why = {s: [] for s in scored}
 
         def update(count, strength, cap, label):
-            """count(表記, 分類) → 回数 で確率を更新する。回数の合計が cap を超えたら cap に縮めて数える。label が空なら理由に出さない。"""
-            ct = sum(count(s, scored[s][2]) for s in elig)
-            if not ct:
+            """count(表記, 分類) → (数える回数, 理由に出す回数) で確率を更新する。回数の合計が cap を超えたら cap に縮めて数える。
+            label が空なら理由に出さない。"""
+            ct = sum(count(s, scored[s][2])[0] for s in elig)
+            if ct <= 0:
                 return
             over = ct > cap
             k, ctf = (cap / ct, cap) if over else (1.0, ct)
             mass = sum(p[s] for s in elig)
             q = {s: p[s] / mass for s in elig}
             for s in elig:
-                n = count(s, scored[s][2])
-                nf = n * k if over else n
+                nf, n = count(s, scored[s][2])
+                nf = nf * k if over else nf
                 p[s] = mass * (nf + strength * q[s]) / (ctf + strength)
-                if n and label:
+                if nf > 0 and label:
                     why[s].append(label if label == '話題' else f'{label} {n}')
+
+        def raw(n):
+            return (float(n), n)
 
         keys = None   # 芯の組：(その前の語・「を」のあと, 「を」だけのあと) の語の芯ごとの回数（基礎の記録にあるのは「を」だけ）
         if self.base:
@@ -509,20 +666,20 @@ class _Scorer:
             # 直前の語が助詞なら、その前の内容語と助詞のあとの記録を重ねる（「を」のあとだけでは とる は「取る」が多いが、
             # 「写真を」のあとなら「撮る」、のように。直前の語の記録の代わりにすると、回数の少ない記録で強い記録を薄めてしまう）
             cnt = BaseModel.count
-            # 話題が遠くて学習が弱いとき（g < gate_base）は、あなたの記録がある所でも使う
-            mine = None if g < self.p.gate_base else self.user
-            if not (mine and mine.uni.get(r)):
+            # 話題が遠くて学習が弱いとき（近さ < gate_base）は、あなたの記録がある所でも使う
+            has_uni = gu >= self.p.gate_base and bool(self.user and self.user.uni.get(r))
+            if not has_uni:
                 c = self.base.uni.get(r)
                 if c:
-                    update(lambda s, cls: cnt(c, s, cls), self.p.base_alpha, self.p.base_cap, '')
-            has_bi = bool(mine and mine.bi.get((prev_surface, r)))
+                    update(lambda s, cls: raw(cnt(c, s, cls)), self.p.base_alpha, self.p.base_cap, '')
+            has_bi = gb >= self.p.gate_base and bool(self.user and self.user.bi.get((prev_surface, r)))
             if prev_surface and prev_surface != BOS and not has_bi:
                 c = self.base.bi.get((prev_surface, r))
                 if c:
-                    update(lambda s, cls: cnt(c, s, cls), self.p.base_beta, self.p.base_cap_bi, '')
+                    update(lambda s, cls: raw(cnt(c, s, cls)), self.p.base_beta, self.p.base_cap_bi, '')
                 c = tri_backoff(self.base.tri, prev2, prev_surface, r) if prev2 else None
                 if c:
-                    update(lambda s, cls: cnt(c, s, cls), self.p.base_tri, self.p.base_cap_tri, '')
+                    update(lambda s, cls: raw(cnt(c, s, cls)), self.p.base_tri, self.p.base_cap_tri, '')
                 if prev2 and self.p.w_key:
                     ab, b = self.base.keys.get((prev2, prev_surface)), self.base.keys.get(('', prev_surface))
                     if ab is not None and b is not None:
@@ -531,13 +688,20 @@ class _Scorer:
             # 語の芯ごとの表記（活用形・複合語をまたぐ、広い記録）→ この読みでの頻度 → 直前の語（狭い記録）の順
             gs = g if self.p.gate_style else 1.0
             if gs > 0.0:
-                self.notation(r, scored, elig, p, why, gs)
-            u = self.user.uni.get(r)
-            if u and g > 0.0:
-                update(lambda s, cls: u.get((s, cls), 0), self.p.alpha / g, math.inf, '頻度')
-            b = self.user.bi.get((prev_surface, r)) if prev_surface and g > 0.0 else None
-            if b:
-                update(lambda s, cls: b.get((s, cls), 0), self.p.beta / g, math.inf, f'「{prev_surface}」のあと')
+                self.notation(r, scored, elig, p, why, gs, self.rel_gates() if self.multi() else None)
+            wcount = lambda w: (lambda s, cls: (w[(s, cls)][0], w[(s, cls)][2]) if (s, cls) in w else (0.0, 0))
+            if wu is not None:
+                update(wcount(wu), self.p.alpha, math.inf, '頻度')
+            else:
+                u = self.user.uni.get(r)
+                if u and g > 0.0:
+                    update(lambda s, cls: raw(u.get((s, cls), 0)), self.p.alpha / g, math.inf, '頻度')
+            if wb is not None:
+                update(wcount(wb), self.p.beta, math.inf, f'「{prev_surface}」のあと')
+            else:
+                b = self.user.bi.get((prev_surface, r)) if prev_surface and g > 0.0 else None
+                if b:
+                    update(lambda s, cls: raw(b.get((s, cls), 0)), self.p.beta / g, math.inf, f'「{prev_surface}」のあと')
         keyed = {}
         if self.ctx:
             keyed = {s: word_key(s) for s in elig}
@@ -819,27 +983,24 @@ class Converter:
                         for sg in segs]
         if lm:
             eos = reading.endswith(('。', '！', '？', '!', '?'))
-            self._choose_sentence(lm, sc.user, segs, at_bos, eos, sc.gate())
+            self._choose_sentence(lm, sc.known_tops(segs), segs, at_bos, eos)
             for sg in segs:
                 del sg.candidates[n_candidates:]
         return segs
 
-    def _choose_sentence(self, lm: CharLm, user: Optional[UserModel], segs: list, bos: bool, eos: bool,
-                         gate: float = 1.0) -> None:
+    def _choose_sentence(self, lm: CharLm, known: list, segs: list, bos: bool, eos: bool) -> None:
         """文全体の選び直し（engine.rs の choose_sentence と同じ）。区切りごとの上位の候補の組み合わせから、
         文字の言語モデルで文全体を見ていちばん良いものを選び、選んだ候補を各区切りの 1 位にする。"""
         p = self.params
         hyps = [(0.0, [], [LM_BOS] if bos else [])]   # (値, 選んだ候補の番号, 直前の文字)
-        for sg in segs:
+        for k, sg in enumerate(segs):
             cands = sg.candidates[:p.lm_cands]
             m = min(c.score for c in cands)
-            used = user.surfaces(sg.reading) if user else {}
-            known = [c.surface in used for c in cands]
             nxt = []
             for v, picks, hist in hyps:
                 for j, c in enumerate(cands):
                     h, lp = lm.extend(hist, c.surface)
-                    chg = 0.0 if j == 0 else (p.lm_change + p.lm_user * gate if known[0] else p.lm_change)
+                    chg = 0.0 if j == 0 else (p.lm_change + p.lm_user * known[k] if known[k] is not None else p.lm_change)
                     x = v - (c.score - m) / p.temp + p.lm_w * (lp * LN_10) + p.lm_char * len(c.surface) - chg
                     nxt.append((x, picks + [j], h))
             nxt.sort(key=lambda t: -t[0])

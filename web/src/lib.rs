@@ -430,14 +430,20 @@ impl State {
                 json!({"text": text})
             }
             "learn_text" => {
-                // 自分の文章から学ぶ。begin：1 回の読み込みの始め（取り消すときは、ここまで戻す）
+                // 自分の文章から学ぶ。begin：1 回の読み込みの始め（取り消すときは、ここまで戻す）。
+                // doc：1 つの文書（ファイル・貼り付けた文章）の始め。その名前。learn_end までに学んだものを、この文書の記録にする
                 let text = s("text");
                 if text.len() > MAX_TEXT {
                     bail!("一度に渡す文章が大きすぎます");
                 }
                 if cmd["begin"].as_bool().unwrap_or(false) {
+                    self.user.end_doc();
                     self.forget_para_learning();
                     self.text_snap = Some(self.user.clone());
+                }
+                if let Some(doc) = cmd["doc"].as_str() {
+                    self.user.end_doc();
+                    self.user.start_doc(doc);
                 }
                 let sys = self.sys.as_ref().context("辞書がまだ読み込まれていません")?;
                 let index = self.index.get_or_insert_with(|| sys.surface_index());
@@ -445,8 +451,14 @@ impl State {
                 self.dirty = true;
                 json!({"sentences": n})
             }
+            "learn_end" => {
+                // 読み込みの終わり。このあと打って学ぶものは「打った文章」に入る
+                self.user.end_doc();
+                json!({"stats": self.user.stats()})
+            }
             "unlearn_text" => {
                 self.user = self.text_snap.take().context("取り消せる読み込みがありません")?;
+                self.user.end_doc();
                 self.forget_para_learning();
                 json!({"stats": self.user.stats()})
             }

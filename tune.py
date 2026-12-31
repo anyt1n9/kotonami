@@ -8,6 +8,7 @@ python tune.py --train 学習用1.md 学習用2.md --dev 調整用.md
 """
 import argparse
 import json
+import os
 
 from evaluate import load_base, load_lm, run
 from ime.analyze import Analyzer
@@ -39,7 +40,9 @@ def main():
     lm = load_lm(no_lm=args.no_lm)
     for p in args.train:
         with open(p, encoding='utf-8') as f:
+            u.start_doc(os.path.basename(p))  # ファイルごとに 1 つの文書
             u.learn_text(f.read(), a, d)
+            u.end_doc()
     with open(args.dev, encoding='utf-8') as f:
         dev = f.read()
     best = {}

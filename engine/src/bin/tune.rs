@@ -28,7 +28,7 @@ use kotonami_engine::charlm::CharLm;
 use kotonami_engine::dictionary::SystemDictionary;
 use kotonami_engine::engine::{Context, Converter, Params};
 use kotonami_engine::eval::{lev, lines, run};
-use kotonami_engine::user_model::UserModel;
+use kotonami_engine::user_model::{doc_name, UserModel};
 use kotonami_engine::{base_file, charlm_file, data_dir, mozc_dir, open_charlm, sudachi_dic};
 
 /// 基礎の強さを合わせるときに動かす強さ。
@@ -315,7 +315,9 @@ fn main() -> Result<()> {
     let lm = open_charlm(&charlm_file(&data), use_lm)?;
     let mut user = UserModel::new();
     for p in &train {
+        user.start_doc(&doc_name(p));
         user.learn_text(&fs::read_to_string(p)?, &mut analyzer, &sysdict);
+        user.end_doc();
     }
     let dev = lines(&fs::read_to_string(&dev)?, &mut analyzer, false, false, false);
     let mut best = serde_json::Map::new();

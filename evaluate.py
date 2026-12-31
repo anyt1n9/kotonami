@@ -230,7 +230,9 @@ def main() -> None:
     user = UserModel()
     for path in args.train:
         with open(path, encoding='utf-8') as f:
+            user.start_doc(os.path.basename(path))  # ファイルごとに 1 つの文書
             user.learn_text(f.read(), analyzer, sysdict)
+            user.end_doc()
     with open(args.test, encoding='utf-8') as f:
         test_text = f.read()
     print('学習した量:', json.dumps(user.stats(), ensure_ascii=False), file=sys.stderr)

@@ -26,7 +26,7 @@ use kotonami_engine::engine::{Converter, NextCand, Params};
 use kotonami_engine::reverse::Reader;
 use kotonami_engine::romaji::first_letter;
 use kotonami_engine::text::{is_kanji_or_kata, last_chars, splitlines};
-use kotonami_engine::user_model::{prev_marker, UserModel};
+use kotonami_engine::user_model::{doc_name, prev_marker, UserModel};
 use kotonami_engine::{base_file, chargpt_dir, charlm_file, data_dir, mozc_dir, open_chargpt, open_charlm, sudachi_dic};
 use serde_json::json;
 
@@ -113,7 +113,9 @@ fn main() -> Result<()> {
     let mut user = UserModel::new();
     for p in &train {
         let text = fs::read_to_string(p).with_context(|| format!("{} を読めません", p.display()))?;
+        user.start_doc(&doc_name(p));
         user.learn_text(&text, &mut analyzer, &sysdict);
+        user.end_doc();
     }
     let empty = UserModel::new();
     let text = fs::read_to_string(&test)?;

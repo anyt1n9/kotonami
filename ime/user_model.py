@@ -11,6 +11,9 @@
           かなで書いた語の漢字は、形態素解析の正規化した形から知る（「について」の「つい」は「つく」で、付く とは分ける）
 - kana  : 読みごとに、ひらがなで書いた語が「漢字のない語」（助詞の「か」・について の「つい」）だったか、
           「漢字のある語をかなで書いたもの」だったか（表記の学習で、ひらがなの候補のどれだけを漢字の語の分と見るかに使う）
+- docs  : 文書ごとの記録（上と同じものを文書ごとに。上の記録は、その合計）。文書に分けて学んだときだけ持つ。
+          変換のときは、いまの文脈がそれぞれの文書の話題にどれだけ近いかで、文書ごとの記録の重みを変える。
+          打ちながら学んだものは「打った文章」という 1 つの文書に入れる
 """
 from __future__ import annotations
 
@@ -24,6 +27,8 @@ BOS = '<BOS>'
 NUM = '<NUM>'
 # 文の途中（直前が語・閉じ括弧・読点など）。記録を引くときは <BOS> と同じに扱い、文の頭でだけ効かせることには使わない
 MID = '<MID>'
+TYPED_DOC = '打った文章'  # 打ちながら学んだものを入れる文書の名前
+EARLIER_DOC = '前の記録'  # 文書を分ける前に学んでいたものを入れる文書の名前
 # このあとが文の頭になる文字（改行・文の終わり・開き括弧）
 STARTS_AFTER = '。．.！？!?「『（(【［[〈《〔｛{“‘'
 
@@ -70,10 +75,18 @@ class UserModel:
         self.words: dict[str, Counter] = defaultdict(Counter)
         self.notation: dict[tuple[str, str], list] = {}  # (語の芯, 読み) → [かなで書いた回数, 漢字で書いた回数]
         self.kana: dict[str, list] = {}  # 読み → [漢字のない語の回数, 漢字のある語をかなで書いた回数]
+        self.docs: list[tuple[str, UserModel]] = []  # (文書の名前, その文書の記録)。空なら文書を分けない
+        self._cur: int | None = None  # いま学んでいる文書（start_doc から end_doc まで。なければ「打った文章」）
 
     # ---- 学ぶ ---------------------------------------------------------
     def learn_tokens(self, toks_a, toks_c, sysdict) -> list[str]:
-        """1 文ぶんの語の並びから覚える。話題の手がかり（語の芯）を返す。"""
+        """1 文ぶんの語の並びから覚える（文書に分けていれば、いま学んでいる文書の記録にも）。話題の手がかり（語の芯）を返す。"""
+        d = self._doc_index()
+        if d is not None:
+            self.docs[d][1]._learn_tokens_here(toks_a, toks_c, sysdict)
+        return self._learn_tokens_here(toks_a, toks_c, sysdict)
+
+    def _learn_tokens_here(self, toks_a, toks_c, sysdict) -> list[str]:
         prev = BOS  # 文の頭・記号のあとは <BOS>、数字のあとは <NUM> を直前の語として覚える
         for t in toks_a:
             if t.reading is None:
@@ -99,6 +112,13 @@ class UserModel:
         return list(dict.fromkeys(t.key for t in list(toks_a) + list(toks_c) if t.content and t.key))
 
     def learn_keys(self, keys) -> None:
+        """1 段落の話題の手がかり（語の芯）を覚える（文書に分けていれば、いま学んでいる文書の記録にも）。"""
+        d = self._doc_index()
+        if d is not None:
+            self.docs[d][1]._learn_keys_here(keys)
+        self._learn_keys_here(keys)
+
+    def _learn_keys_here(self, keys) -> None:
         keys = list(dict.fromkeys(keys))[: self.MAX_KEYS_PER_UNIT]  # 段落の前から MAX_KEYS_PER_UNIT 語まで
         if not keys:
             return
@@ -109,6 +129,38 @@ class UserModel:
             for b in keys:
                 if a != b:
                     ca[b] += 1
+
+    def start_doc(self, name: str) -> None:
+        """新しい文書を学び始める（end_doc までに学んだものを、この文書の記録にする）。
+        まだ文書を分けていなくて、学んだものがあれば、それを先に「前の記録」という文書にする。"""
+        if not self.docs and not self._is_blank():
+            self.docs.append((EARLIER_DOC, self._as_part()))
+        self.docs.append((name, UserModel()))
+        self._cur = len(self.docs) - 1
+
+    def end_doc(self) -> None:
+        """文書を学び終える。何も学ばなかった文書は捨てる。このあと学ぶものは「打った文章」に入る。"""
+        d, self._cur = self._cur, None
+        if d is not None and self.docs[d][1]._is_blank():
+            del self.docs[d]
+
+    def _is_blank(self) -> bool:
+        return self.n_units == 0 and not self.uni and not self.bi and not self.words and not self.notation
+
+    def _as_part(self) -> 'UserModel':
+        m = UserModel.from_dict(self.to_dict(docs=False))
+        return m
+
+    def _doc_index(self) -> int | None:
+        if not self.docs:
+            return None
+        if self._cur is not None:
+            return self._cur
+        for i, (name, _) in enumerate(self.docs):
+            if name == TYPED_DOC:
+                return i
+        self.docs.append((TYPED_DOC, UserModel()))
+        return len(self.docs) - 1
 
     def learn_text(self, text: str, analyzer: Analyzer, sysdict) -> None:
         """自分の文章を読ませて覚える。段落（行）ごとに話題をまとめる。"""
@@ -158,6 +210,8 @@ class UserModel:
                     continue
                 for sk in [sk for sk in table[k] if sk[0] == surface]:
                     n += table[k].pop(sk)
+        for _, part in self.docs:
+            part.forget(surface)
         key = word_key(surface)  # 話題の記録（一緒に出た語）からも消す
         if key and key in self.key_count:
             del self.key_count[key]
@@ -167,7 +221,7 @@ class UserModel:
 
     # ---- 保存 ---------------------------------------------------------
     def stats(self) -> dict:
-        return {
+        st = {
             '読みの数': len(self.uni),
             '覚えた語の延べ数': sum(sum(c.values()) for c in self.uni.values()),
             '直前の語との組': len(self.bi),
@@ -175,8 +229,11 @@ class UserModel:
             '自分の辞書に足した語': sum(len(c) for c in self.words.values()),
             '表記を覚えた語の芯': len(self.notation),
         }
+        if self.docs:
+            st['文書の数'] = len(self.docs)
+        return st
 
-    def save(self, path: str) -> None:
+    def to_dict(self, docs: bool = True) -> dict:
         enc = lambda c: {f'{s}\t{cls}': n for (s, cls), n in c.items()}
         data = {
             'uni': {r: enc(c) for r, c in self.uni.items()}, 'words': self.words,
@@ -185,14 +242,22 @@ class UserModel:
             'notation': [[k[0], k[1], v[0], v[1]] for k, v in self.notation.items()],
             'kana': [[r, v[0], v[1]] for r, v in self.kana.items()],
         }
+        if docs and self.docs:  # 文書ごとの記録（文書を分けていなければ書かない）
+            data['docs'] = [{'name': name, 'model': m.to_dict()} for name, m in self.docs]
+        return data
+
+    def save(self, path: str) -> None:
         with open(path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False)
+            json.dump(self.to_dict(), f, ensure_ascii=False)
 
     @classmethod
     def load(cls, path: str) -> 'UserModel':
-        m = cls()
         with open(path, encoding='utf-8') as f:
-            d = json.load(f)
+            return cls.from_dict(json.load(f))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'UserModel':
+        m = cls()
         dec = lambda c: Counter({tuple(k.split('\t', 1)): n for k, n in c.items()})
         m.uni = defaultdict(Counter, {k: dec(v) for k, v in d['uni'].items()})
         m.words = defaultdict(Counter, {k: Counter(v) for k, v in d['words'].items()})
@@ -202,6 +267,7 @@ class UserModel:
         m.n_units = d['n_units']
         m.notation = {(k, r): [a, b] for k, r, a, b in d.get('notation', [])}  # 前の版の記録にはない
         m.kana = {r: [a, b] for r, a, b in d.get('kana', [])}
+        m.docs = [(x['name'], cls.from_dict(x['model'])) for x in d.get('docs', [])]  # 前の版の記録にはない
         return m
 
 

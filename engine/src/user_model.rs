@@ -12,6 +12,11 @@
 //! - kana  : 読みごとに、ひらがなで書いた語が「漢字のない語」（助詞の「か」・について の「つい」）だったか、
 //!   「漢字のある語をかなで書いたもの」だったか（表記の学習で、ひらがなの候補のどれだけを漢字の語の分と見るかに使う）
 //!
+//! - docs  : 文書ごとの記録（上と同じものを文書ごとに。上の記録は、その合計）。文書に分けて学んだときだけ持つ。
+//!   変換のときは、いまの文脈がそれぞれの文書の話題にどれだけ近いかで、文書ごとの記録の重みを変える
+//!   （技術の文書と写真の説明の両方を学んでも、技術の文書を打つときは技術の文書の記録が効く）。
+//!   打ちながら学んだものは「打った文章」という 1 つの文書に入れる
+//!
 //! 並びは覚えた順のまま持つ（IndexMap）。候補を足す順・同点のときの順が、実行ごとに変わらないように。
 //! 保存の形（JSON）は Python の試作（ime/user_model.py）と同じなので、どちらで覚えたものも読める。
 
@@ -127,7 +132,28 @@ pub struct UserModel {
     pub notation: IndexMap<Pair, Notation>,
     /// 読み → (漢字のない語の回数, 漢字のある語をかなで書いた回数)
     pub kana: IndexMap<String, (u32, u32)>,
+    /// 文書ごとの記録（空なら文書を分けない。あれば uni・bi・key_count・n_units はその合計）
+    pub docs: Vec<DocPart>,
+    /// いま学んでいる文書（start_doc から end_doc まで。なければ「打った文章」）
+    cur: Option<usize>,
 }
+
+/// 1 つの文書から学んだ記録（m の docs は空）。
+#[derive(Clone, Debug, Default)]
+pub struct DocPart {
+    pub name: String,
+    pub m: UserModel,
+}
+
+/// ファイルから学ぶときの文書の名前（ファイルの名前）。
+pub fn doc_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// 打ちながら学んだものを入れる文書の名前。
+pub const TYPED_DOC: &str = "打った文章";
+/// 文書を分ける前に学んでいたものを入れる文書の名前。
+pub const EARLIER_DOC: &str = "前の記録";
 
 /// 覚えた量（evaluate で表示する）。
 #[derive(Debug, Serialize)]
@@ -144,6 +170,13 @@ pub struct Stats {
     pub words: usize,
     #[serde(rename = "表記を覚えた語の芯")]
     pub notation: usize,
+    /// 文書を分けていなければ 0（書かない）
+    #[serde(rename = "文書の数", skip_serializing_if = "is_zero")]
+    pub docs: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn bump(c: &mut Counts, surface: &str, cls: Cls) {
@@ -153,6 +186,44 @@ fn bump(c: &mut Counts, surface: &str, cls: Cls) {
             c.insert(SurfCls(surface.to_string(), cls), 1);
         }
     }
+}
+
+fn bump_bi(m: &mut IndexMap<Pair, Counts>, prev: &str, r: &str, surface: &str, cls: Cls) {
+    match m.get_mut(&PairRef(prev, r)) {
+        Some(c) => bump(c, surface, cls),
+        None => {
+            let mut c = Counts::new();
+            bump(&mut c, surface, cls);
+            m.insert(Pair(prev.to_string(), r.to_string()), c);
+        }
+    }
+}
+
+/// 頻度と直前の語の記録から表記を消す。消した回数を返す。
+fn forget_counts(uni: &mut IndexMap<String, Counts>, bi: &mut IndexMap<Pair, Counts>, surface: &str) -> u64 {
+    let mut n = 0u64;
+    for c in uni.values_mut() {
+        c.retain(|k, v| {
+            if k.0 == surface {
+                n += *v as u64;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    bi.retain(|k, _| k.0 != surface); // その語のあとの記録は丸ごと
+    for c in bi.values_mut() {
+        c.retain(|k, v| {
+            if k.0 == surface {
+                n += *v as u64;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    n
 }
 
 fn bump_str(c: &mut IndexMap<String, u32>, k: &str) {
@@ -232,8 +303,15 @@ impl UserModel {
 
     // ---- 学ぶ ---------------------------------------------------------
 
-    /// 1 文ぶんの語の並びから覚える。話題の手がかり（語の芯）を返す。
+    /// 1 文ぶんの語の並びから覚える（文書に分けていれば、いま学んでいる文書の記録にも）。話題の手がかり（語の芯）を返す。
     pub fn learn_tokens(&mut self, toks_a: &[Token], toks_c: &[Token], sysdict: &SystemDictionary) -> Vec<String> {
+        if let Some(d) = self.doc_index() {
+            self.docs[d].m.learn_tokens_here(toks_a, toks_c, sysdict);
+        }
+        self.learn_tokens_here(toks_a, toks_c, sysdict)
+    }
+
+    fn learn_tokens_here(&mut self, toks_a: &[Token], toks_c: &[Token], sysdict: &SystemDictionary) -> Vec<String> {
         let mut prev = BOS.to_string(); // 文の頭・記号のあとは <BOS>、数字のあとは <NUM> を直前の語として覚える
         for t in toks_a {
             let Some(r) = &t.reading else {
@@ -264,15 +342,7 @@ impl UserModel {
                     n.1 += 1;
                 }
             }
-            let pair = PairRef(&prev, r);
-            match self.bi.get_mut(&pair) {
-                Some(c) => bump(c, &t.surface, t.cls),
-                None => {
-                    let mut c = Counts::new();
-                    bump(&mut c, &t.surface, t.cls);
-                    self.bi.insert(Pair(prev.clone(), r.clone()), c);
-                }
-            }
+            bump_bi(&mut self.bi, &prev, r, &t.surface, t.cls);
             prev = t.surface.clone();
         }
         let a_set: std::collections::HashSet<(Option<&str>, &str)> =
@@ -296,7 +366,15 @@ impl UserModel {
         dedup_ordered(toks_a.iter().chain(toks_c).filter(|t| t.content).filter_map(|t| t.key.clone()))
     }
 
+    /// 1 段落の話題の手がかり（語の芯）を覚える（文書に分けていれば、いま学んでいる文書の記録にも）。
     pub fn learn_keys(&mut self, keys: Vec<String>) {
+        if let Some(d) = self.doc_index() {
+            self.docs[d].m.learn_keys_here(keys.clone());
+        }
+        self.learn_keys_here(keys);
+    }
+
+    fn learn_keys_here(&mut self, keys: Vec<String>) {
         let mut keys = dedup_ordered(keys);
         keys.truncate(Self::MAX_KEYS_PER_UNIT); // 段落の前から MAX_KEYS_PER_UNIT 語まで
         if keys.is_empty() {
@@ -312,6 +390,61 @@ impl UserModel {
                 }
             }
         }
+    }
+
+    /// 新しい文書を学び始める（end_doc までに学んだものを、この文書の記録にする）。
+    /// まだ文書を分けていなくて、学んだものがあれば、それを先に「前の記録」という文書にする。
+    pub fn start_doc(&mut self, name: &str) {
+        self.split_earlier();
+        self.docs.push(DocPart { name: name.to_string(), m: UserModel::new() });
+        self.cur = Some(self.docs.len() - 1);
+    }
+
+    /// 文書を学び終える。何も学ばなかった文書は捨てる。このあと学ぶもの（打ちながら学ぶもの）は「打った文章」に入る。
+    pub fn end_doc(&mut self) {
+        if let Some(d) = self.cur.take() {
+            if self.docs[d].m.is_blank() {
+                self.docs.remove(d);
+            }
+        }
+    }
+
+    /// 文書を分けていないときに学んだもの（合計）を、1 つの文書にする。
+    fn split_earlier(&mut self) {
+        if self.docs.is_empty() && !self.is_blank() {
+            self.docs.push(self.as_part(EARLIER_DOC));
+        }
+    }
+
+    /// 何も学んでいないか（自分の辞書の語・表記の記録も含めて）。
+    fn is_blank(&self) -> bool {
+        self.n_units == 0 && self.uni.is_empty() && self.bi.is_empty() && self.words.is_empty() && self.notation.is_empty()
+    }
+
+    /// この記録（文書の並びは除く）を、1 つの文書にする。
+    fn as_part(&self, name: &str) -> DocPart {
+        let mut m = self.clone();
+        m.docs.clear();
+        m.cur = None;
+        DocPart { name: name.to_string(), m }
+    }
+
+    /// いま学んでいるものを入れる文書（文書を分けていなければ None。start_doc の外なら「打った文章」）。
+    fn doc_index(&mut self) -> Option<usize> {
+        if self.docs.is_empty() {
+            return None;
+        }
+        if let Some(d) = self.cur {
+            return Some(d);
+        }
+        let d = match self.docs.iter().position(|p| p.name == TYPED_DOC) {
+            Some(d) => d,
+            None => {
+                self.docs.push(DocPart { name: TYPED_DOC.to_string(), m: UserModel::new() });
+                self.docs.len() - 1
+            }
+        };
+        Some(d)
     }
 
     /// 自分の文章を読ませて覚える。段落（行）ごとに話題をまとめる。
@@ -330,6 +463,16 @@ impl UserModel {
 
     /// ほかの記録を足し合わせる（並びは、こちらにあった順のあとに、あちらで初めて出た順）。
     pub fn merge(&mut self, other: UserModel) {
+        // 文書を分けているなら、文書の並びもつなぐ（分けていないほうは 1 つの文書にする）
+        if !self.docs.is_empty() || !other.docs.is_empty() {
+            let mut theirs = other.docs.clone();
+            if theirs.is_empty() && !other.is_blank() {
+                theirs.push(other.as_part(EARLIER_DOC));
+            }
+            self.split_earlier();
+            self.docs.extend(theirs);
+            self.cur = None;
+        }
         fn add<K: Hash + Eq>(to: &mut IndexMap<K, u32>, from: IndexMap<K, u32>) {
             for (k, n) in from {
                 *to.entry(k).or_insert(0) += n;
@@ -380,6 +523,8 @@ impl UserModel {
         self.key_count.clear();
         self.cooc.clear();
         self.n_units = 0;
+        self.docs.clear();
+        self.cur = None;
     }
 
     // ---- 使う ---------------------------------------------------------
@@ -423,26 +568,9 @@ impl UserModel {
                 n += v as u64;
             }
         }
-        for c in self.uni.values_mut() {
-            c.retain(|k, v| {
-                if k.0 == surface {
-                    n += *v as u64;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        self.bi.retain(|k, _| k.0 != surface); // その語のあとの記録は丸ごと
-        for c in self.bi.values_mut() {
-            c.retain(|k, v| {
-                if k.0 == surface {
-                    n += *v as u64;
-                    false
-                } else {
-                    true
-                }
-            });
+        n += forget_counts(&mut self.uni, &mut self.bi, surface);
+        for part in &mut self.docs {
+            part.m.forget(surface);
         }
         if let Some(key) = word_key(surface) {
             // 話題の記録（一緒に出た語）からも消す
@@ -469,6 +597,7 @@ impl UserModel {
             keys: self.key_count.len(),
             words: self.words.values().map(|c| c.len()).sum(),
             notation: self.notation.len(),
+            docs: self.docs.len(),
         }
     }
 
@@ -480,10 +609,14 @@ impl UserModel {
 
     /// 保存の形（JSON。Python 版と同じ）にする。
     pub fn to_json(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self.to_saved())?)
+    }
+
+    fn to_saved(&self) -> Saved {
         let enc = |c: &Counts| -> IndexMap<String, u32> {
             c.iter().map(|(k, &n)| (format!("{}\t{}", k.0, k.1.as_str()), n)).collect()
         };
-        let data = Saved {
+        Saved {
             uni: self.uni.iter().map(|(r, c)| (r.clone(), enc(c))).collect(),
             words: self.words.clone(),
             bi: self.bi.iter().map(|(k, c)| (k.0.clone(), k.1.clone(), enc(c))).collect(),
@@ -492,8 +625,8 @@ impl UserModel {
             n_units: self.n_units,
             notation: self.notation.iter().map(|(k, v)| (k.0.clone(), k.1.clone(), v.0, v.1)).collect(),
             kana: self.kana.iter().map(|(r, v)| (r.clone(), v.0, v.1)).collect(),
-        };
-        Ok(serde_json::to_vec(&data)?)
+            docs: self.docs.iter().map(|d| SavedDoc { name: d.name.clone(), model: d.m.to_saved() }).collect(),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -507,7 +640,10 @@ impl UserModel {
 
     /// 保存の形（JSON）から読む。
     pub fn from_json(bytes: &[u8]) -> Result<UserModel> {
-        let d: Saved = serde_json::from_slice(bytes)?;
+        Self::from_saved(serde_json::from_slice(bytes)?)
+    }
+
+    fn from_saved(d: Saved) -> Result<UserModel> {
         let dec = |c: IndexMap<String, u32>| -> Result<Counts> {
             c.into_iter()
                 .map(|(k, n)| {
@@ -530,6 +666,9 @@ impl UserModel {
         m.n_units = d.n_units;
         m.notation = d.notation.into_iter().map(|(k, rk, a, b)| (Pair(k, rk), (a, b))).collect();
         m.kana = d.kana.into_iter().map(|(r, a, b)| (r, (a, b))).collect();
+        for sd in d.docs {
+            m.docs.push(DocPart { name: sd.name, m: Self::from_saved(sd.model)? });
+        }
         Ok(m)
     }
 }
@@ -548,6 +687,16 @@ struct Saved {
     /// [読み, 漢字のない語の回数, 漢字のある語をかなで書いた回数]
     #[serde(default)]
     kana: Vec<(String, u32, u32)>,
+    /// 文書ごとの記録（文書を分けていなければ書かない。前の版の記録にはない）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    docs: Vec<SavedDoc>,
+}
+
+/// 文書ごとの記録（model は、文書の並びのない Saved）。
+#[derive(Serialize, Deserialize)]
+struct SavedDoc {
+    name: String,
+    model: Saved,
 }
 
 #[cfg(test)]
@@ -582,6 +731,39 @@ mod tests {
         assert!(m.bi.is_empty());
         assert!(!m.key_count.contains_key("観賞"));
         assert!(!m.cooc["熱帯魚"].contains_key("観賞"));
+    }
+
+    #[test]
+    fn docs_split() {
+        let mut m = UserModel::new();
+        m.learn_keys(vec!["熱帯魚".into()]); // 文書に分ける前に学んだもの
+        m.start_doc("写真.txt");
+        m.learn_keys(vec!["写真".into(), "撮影".into()]);
+        m.end_doc();
+        m.start_doc("空.txt"); // 何も学ばなかった文書は残らない
+        m.end_doc();
+        m.learn_keys(vec!["写真".into()]); // 打ちながら学んだもの
+        let names: Vec<_> = m.docs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, [EARLIER_DOC, "写真.txt", TYPED_DOC]);
+        // 全体の記録は、文書ごとの記録の合計
+        assert_eq!(m.n_units, 3);
+        assert_eq!(m.docs.iter().map(|d| d.m.n_units).sum::<u32>(), 3);
+        assert_eq!((m.key_count["写真"], m.docs[1].m.key_count["写真"], m.docs[2].m.key_count["写真"]), (2, 1, 1));
+        assert!(m.docs.iter().all(|d| d.m.docs.is_empty()));
+        // 保存して読み直しても、文書ごとの記録は残る
+        let back = UserModel::from_json(&m.to_json().unwrap()).unwrap();
+        let names: Vec<_> = back.docs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, [EARLIER_DOC, "写真.txt", TYPED_DOC]);
+        assert_eq!(back.docs[1].m.key_count, m.docs[1].m.key_count);
+        assert_eq!(back.stats().docs, 3);
+        // 消すと、文書ごとの記録からも消える
+        m.forget("写真");
+        assert!(!m.key_count.contains_key("写真"));
+        assert!(m.docs.iter().all(|d| !d.m.key_count.contains_key("写真")));
+        // 分けていない記録は、文書の欄を書かない（前の版の記録と同じ形）
+        let mut flat = UserModel::new();
+        flat.learn_keys(vec!["熱帯魚".into()]);
+        assert!(flat.docs.is_empty() && !String::from_utf8(flat.to_json().unwrap()).unwrap().contains("docs"));
     }
 
     #[test]
