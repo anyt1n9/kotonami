@@ -19,7 +19,8 @@
 //!   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 //!
 //! 最後に：区切りごとの上位の候補の組み合わせから、文字の言語モデル（charlm.rs）で文として自然なものを選び、
-//!   各区切りの 1 位にする（choose_sentence。1 位から変えるほど引く。区切り方は変えない）。
+//!   各区切りの 1 位にする（choose_sentence。1 位から変えるほど引く）。1 段目のいちばんの道の近くの別の区切り方でも
+//!   同じように選び、辞書のコストの差を引いて比べる（区切り方の選び直し。resel_alts）。
 //!   zenz（zenz.rs。かな漢字変換用に学習された小さな GPT-2）があれば、残った組み合わせの上位に
 //!   log P(文 | 読み, 左の文脈) を足して選び直す（choose_zenz。Rust 版とブラウザ版だけ）。
 //!
@@ -227,6 +228,14 @@ pub struct Params {
     pub zenz_gen_change: f64,
     /// zenz：いちばんの候補の、あなたの記録にある書き方の区切りを、書かせた文が変えるなら、1 つごとにさらに引く分
     pub zenz_gen_user: f64,
+    /// 区切り方の選び直し：1 段目のいちばんの道の区切りを 1 つずつ使えなくした別の道（別の区切り方）のうち、
+    /// コストの差が resel_margin までのものを、差の小さい順にいくつ見るか。それぞれで候補を並べて文全体を選び
+    /// （choose_sentence）、その値から、コストの差 / temp × resel_w と、いちばんの文のあなたの記録にある書き方の
+    /// 区切りを失うごとに resel_user（話題の近さを掛ける）を引いて、いちばんの区切り方の文と比べる。0 なら選び直さない
+    pub resel_alts: usize,
+    pub resel_margin: f64,
+    pub resel_w: f64,
+    pub resel_user: f64,
     /// 次の語の予測（predict.rs）：文字の言語モデルの確率（自然対数）に掛ける強さ
     pub pred_lm_w: f64,
     /// 次の語の予測：辞書のコスト / temp に掛ける強さ
@@ -334,6 +343,10 @@ impl Default for Params {
             zenz_gen_take: 1,
             zenz_gen_change: 5.0,
             zenz_gen_user: 4.0,
+            resel_alts: 4,
+            resel_margin: 3000.0,
+            resel_w: 1.0,
+            resel_user: 2.0,
             pred_lm_w: 1.0,
             pred_cost_w: 0.25,
             pred_conn_w: 0.5,
@@ -1579,6 +1592,13 @@ fn skeleton_avg(keyed: &[(usize, String)], raw: &[f64], p: &[f64]) -> Vec<f64> {
 }
 
 /// 網の節（読みの i 文字目から end 文字目までの 1 語）。
+/// 1 段目を前から進めた途中の値（viterbi）：節ごとのいちばん小さいコストとその前の節、字ごとにそこで終わる節。
+struct Forward {
+    total: Vec<f64>,
+    back: Vec<usize>,
+    ends: Vec<Vec<usize>>,
+}
+
 struct Node {
     start: usize,
     end: usize,
@@ -1732,22 +1752,92 @@ impl<'a> Converter<'a> {
         let at_bos = prev == BOS;
         let (prev, start, no_suf) = split_prev(prev);
         sc.no_suf = no_suf && (start || self.params.comma_suf_noun);
-        let (path, nodes) = self.segment(&mut sc, reading, &chars, prev, start);
+        let (nodes, starts) = self.lattice(&mut sc, reading, &chars, prev);
+        let seg_lm = SegLm::new(sc.base, sc.user, &self.params, &self.sys.cls, reading, &chars, &nodes);
+        let (path, cost, fwd) = match self.viterbi(&nodes, &starts, seg_lm.as_ref(), start, None, None) {
+            Some((p, c, f)) => (p, c, Some(f)),
+            None => (Vec::new(), 0.0, None),
+        };
         let lm = self.active_lm();
         // 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
         let n_keep = if lm.is_some() { n_candidates.max(self.params.lm_cands) } else { n_candidates };
-        let spans: Vec<Span> = path.iter().map(|&nd| (nodes[nd].start, nodes[nd].end, nodes[nd].lid)).collect();
-        let mut segs = self.build(&mut sc, reading, &chars, &spans, None, prev, n_keep).unwrap_or_default();
+        let spans_of = |path: &[usize]| -> Vec<Span> {
+            path.iter().map(|&nd| (nodes[nd].start, nodes[nd].end, nodes[nd].lid)).collect()
+        };
+        let mut segs = self.build(&mut sc, reading, &chars, &spans_of(&path), None, prev, n_keep).unwrap_or_default();
         if let Some(lm) = lm {
             let eos = reading.ends_with(['。', '！', '？', '!', '?']);
             let known = sc.known_tops(&segs);
             let hyps = self.choose_sentence(lm, &known, &segs, at_bos, eos);
             let p = &self.params;
+            // 別の区切り方で選んだ文（値, 文, 区切り。選んだ候補を 1 位にしてある）
+            let mut alts: Vec<(f64, String, Vec<Segment>)> = Vec::new();
+            if p.resel_alts > 0 && !hyps.is_empty() {
+                let mut paths: Vec<(Vec<usize>, f64)> = Vec::new();
+                for &nd in &path {
+                    let ban = (nodes[nd].start, nodes[nd].end);
+                    if let Some((q, c, _)) = self.viterbi(&nodes, &starts, seg_lm.as_ref(), start, Some(ban), fwd.as_ref()) {
+                        let same = |a: &[usize]| {
+                            a.len() == q.len()
+                                && a.iter().zip(&q).all(|(&x, &y)| (nodes[x].start, nodes[x].end) == (nodes[y].start, nodes[y].end))
+                        };
+                        if c - cost <= p.resel_margin && !paths.iter().any(|(a, _)| same(a)) {
+                            paths.push((q, c));
+                        }
+                    }
+                }
+                paths.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                paths.truncate(p.resel_alts);
+                let text_of = |segs: &[Segment], picks: &[usize]| -> String {
+                    segs.iter().zip(picks).map(|(s, &j)| s.candidates[j].surface.as_str()).collect()
+                };
+                let top = text_of(&segs, &hyps[0].1);
+                let mine = self.known_spans(&mut sc, &segs, &hyps[0].1);
+                let multi = sc.multi();
+                let gate = sc.gate();
+                for (q, c) in paths {
+                    let Some(mut sg) = self.build(&mut sc, reading, &chars, &spans_of(&q), None, prev, n_keep) else {
+                        continue;
+                    };
+                    let kn = sc.known_tops(&sg);
+                    let Some((v, picks)) = self.choose_sentence(lm, &kn, &sg, at_bos, eos).into_iter().next() else {
+                        continue;
+                    };
+                    let t = text_of(&sg, &picks);
+                    if t == top {
+                        continue;
+                    }
+                    let theirs = self.known_spans(&mut sc, &sg, &picks);
+                    let lost: Vec<f64> = mine.iter().filter(|k| !theirs.iter().any(|x| x.0 == k.0)).map(|k| k.1).collect();
+                    let lost = if multi { py_sum(lost) } else { gate * lost.len() as f64 };
+                    let v = v - p.resel_w * (c - cost) / p.temp - p.resel_user * lost;
+                    put_first(&mut sg, &picks);
+                    alts.push((v, t, sg));
+                }
+            }
             let mut pick = Pick::Hyp(0);
+            let mut zenz_done = false;
             if let Some(z) = self.active_zenz() {
-                if (hyps.len() >= 2 || (p.zenz_gen > 0 && !hyps.is_empty())) && reading.chars().count() >= p.zenz_min {
+                if (hyps.len() >= 2 || (p.zenz_gen > 0 && !hyps.is_empty()) || !alts.is_empty())
+                    && reading.chars().count() >= p.zenz_min
+                {
                     let sent = Sent { reading, chars: &chars, prev, bos: at_bos, eos, n_keep };
-                    pick = self.choose_zenz(z, &mut sc, lm, ctx, &sent, &segs, &hyps);
+                    pick = self.choose_zenz(z, &mut sc, lm, ctx, &sent, &segs, &hyps, std::mem::take(&mut alts));
+                    zenz_done = true;
+                }
+            }
+            if !zenz_done {
+                // zenz なし：いちばんの区切り方の文と、別の区切り方の文のうち、値がいちばん高いもの（同じなら先のもの）
+                let mut bv = hyps.first().map_or(f64::NEG_INFINITY, |h| h.0);
+                let mut bi = None;
+                for (i, a) in alts.iter().enumerate() {
+                    if a.0 > bv {
+                        bv = a.0;
+                        bi = Some(i);
+                    }
+                }
+                if let Some(i) = bi {
+                    pick = Pick::Gen(alts.swap_remove(i).2);
                 }
             }
             match pick {
@@ -1861,6 +1951,7 @@ impl<'a> Converter<'a> {
         sent: &Sent<'_>,
         segs: &[Segment],
         hyps: &[(f64, Vec<usize>)],
+        alts: Vec<(f64, String, Vec<Segment>)>,
     ) -> Pick {
         let p = &self.params;
         let multi = sc.multi();
@@ -1924,6 +2015,13 @@ impl<'a> Converter<'a> {
                 gens.push(g);
             }
         }
+        // 別の区切り方で選んだ文（書かせた文と同じなら、書かせた文の値のまま）
+        for (v, t, g) in alts {
+            if !opts.iter().any(|o| o.2 == t) {
+                opts.push((v, None, t));
+                gens.push(g);
+            }
+        }
         let texts: Vec<String> = opts.iter().map(|o| o.2.clone()).collect();
         let zs = z.score(sent.reading, left, &texts);
         let mut best = 0;
@@ -1942,6 +2040,26 @@ impl<'a> Converter<'a> {
                 Pick::Gen(gens.swap_remove(k))
             }
         }
+    }
+
+    /// 選んだ候補 picks のうち、あなたの記録にある書き方の区切り：((始めの字, 終わりの字, 表記), その記録の話題の近さ)。
+    fn known_spans(
+        &self,
+        sc: &mut Scorer<'_>,
+        segs: &[Segment],
+        picks: &[usize],
+    ) -> Vec<((usize, usize, String), f64)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (sg, &j) in segs.iter().zip(picks) {
+            let n = sg.reading.chars().count();
+            let sf = &sg.candidates[j].surface;
+            if let Some((g, _)) = sc.surface_gate(&sg.reading, sf) {
+                out.push(((at, at + n, sf.clone()), g));
+            }
+            at += n;
+        }
+        out
     }
 
     /// zenz が書いた文 text を、読みの区切り方と、区切りごとの候補（辞書の語・ひらがな・カタカナ）に当てはめる。
@@ -2009,7 +2127,8 @@ impl<'a> Converter<'a> {
 
     /// 文全体の選び直し：区切りごとの上位の候補の組み合わせを、文字の言語モデルで文全体を見て値をつけ、
     /// 値の高い順に返す（組み合わせ = 区切りごとに選んだ候補の番号）。convert が 1 番目（zenz があれば
-    /// choose_zenz が選んだもの）を各区切りの 1 位にする（ほかの候補の順はそのまま）。区切り方は変えない。
+    /// choose_zenz が選んだもの）を各区切りの 1 位にする（ほかの候補の順はそのまま）。区切り方は segs のまま
+    /// （別の区切り方とは convert が比べる）。
     ///
     /// 組み合わせの値は、区切りごとの（1 位との点の差 ÷ temp。候補の確率の対数に当たる）の和に、
     /// lm_w × ln P(文の文字の並び) と lm_char × 字数を足し、1 位から変えた区切りごとに lm_change を引いたもの
@@ -2063,16 +2182,8 @@ impl<'a> Converter<'a> {
         fin
     }
 
-    /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、網の節。
-    /// start：読みが文の頭から始まるか（split_prev）。
-    fn segment(
-        &self,
-        sc: &mut Scorer<'_>,
-        reading: &str,
-        chars: &[usize],
-        prev: &str,
-        start: bool,
-    ) -> (Vec<usize>, Vec<Node>) {
+    /// 1 段目の網：節（0 番は文頭）と、字ごとにそこから始まる節の番号。
+    fn lattice(&self, sc: &mut Scorer<'_>, reading: &str, chars: &[usize], prev: &str) -> (Vec<Node>, Vec<Vec<usize>>) {
         let n = chars.len() - 1;
         let mut nodes = vec![Node { start: 0, end: 0, lid: 0, rid: 0, cost: 0.0, surface: prev.to_string() }]; // 0 番は文頭
         let mut starts: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -2101,22 +2212,60 @@ impl<'a> Converter<'a> {
                 nodes.push(Node { start: i, end: i + 1, lid: nid, rid: nid, cost: 10000.0, surface });
             }
         }
+        (nodes, starts)
+    }
 
-        let mut total = vec![f64::INFINITY; nodes.len()];
-        total[0] = 0.0;
-        let mut back = vec![0usize; nodes.len()];
-        let mut ends: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        ends[0].push(0);
-        let lm = SegLm::new(sc.base, sc.user, &self.params, &self.sys.cls, reading, chars, &nodes);
+    /// 1 段目：辞書のコストで区切り方を決める（ビタビ法）。返すのは文頭の次からの節の番号と、その道のコストと、
+    /// 前から進めた途中の値。start：読みが文の頭から始まるか（split_prev）。ban：使わない区切り（始めの字, 終わりの字）。
+    /// その区切りの節をどれも使わない道のうちでいちばん良いもの（別の区切り方。どの道もなければ None）。
+    /// from：使わない区切りなしで進めた途中の値。あれば、使わない区切りの始めの字より前はそれを使う（同じ値になる）。
+    fn viterbi(
+        &self,
+        nodes: &[Node],
+        starts: &[Vec<usize>],
+        lm: Option<&SegLm<'_>>,
+        start: bool,
+        ban: Option<(usize, usize)>,
+        from: Option<&Forward>,
+    ) -> Option<(Vec<usize>, f64, Forward)> {
+        let n = starts.len();
+        let banned = |c: usize| ban == Some((nodes[c].start, nodes[c].end));
+        let (mut total, mut back, mut ends, i0) = match (from, ban) {
+            (Some(f), Some((s, _))) => {
+                // s より前から始まる節の値は、使わない区切りがあっても変わらない
+                let mut total = f.total.clone();
+                for (c, nd) in nodes.iter().enumerate().skip(1) {
+                    if nd.start >= s {
+                        total[c] = f64::INFINITY;
+                    }
+                }
+                let ends: Vec<Vec<usize>> = f
+                    .ends
+                    .iter()
+                    .map(|e| e.iter().copied().filter(|&c| c == 0 || nodes[c].start < s).collect())
+                    .collect();
+                (total, f.back.clone(), ends, s)
+            }
+            _ => {
+                let mut total = vec![f64::INFINITY; nodes.len()];
+                total[0] = 0.0;
+                let mut ends: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+                ends[0].push(0);
+                (total, vec![0usize; nodes.len()], ends, 0)
+            }
+        };
         let mut extra: Vec<f64> = Vec::new();
-        for i in 0..n {
+        for i in i0..n {
             if ends[i].is_empty() || starts[i].is_empty() {
                 continue;
             }
-            let adds = lm.as_ref().map(|lm| lm.adds(&ends[i], &starts[i], &nodes, &back));
+            let adds = lm.map(|lm| lm.adds(&ends[i], &starts[i], nodes, &back));
             extra.clear();
             extra.resize(ends[i].len(), 0.0);
             for (ci, &c) in starts[i].iter().enumerate() {
+                if banned(c) {
+                    continue;
+                }
                 let lid = nodes[c].lid;
                 if let Some(a) = &adds {
                     for &(pi, v) in &a[ci] {
@@ -2146,11 +2295,13 @@ impl<'a> Converter<'a> {
                 }
             }
             for &c in &starts[i] {
-                ends[nodes[c].end].push(c);
+                if !banned(c) {
+                    ends[nodes[c].end].push(c);
+                }
             }
         }
         let last = &ends[n];
-        let mut node = last[0];
+        let mut node = *last.first()?;
         let mut best = total[node] + self.sys.conn(nodes[node].rid, 0) as f64;
         for &c in &last[1..] {
             let v = total[c] + self.sys.conn(nodes[c].rid, 0) as f64;
@@ -2165,7 +2316,7 @@ impl<'a> Converter<'a> {
             node = back[node];
         }
         path.reverse();
-        (path, nodes)
+        Some((path, best, Forward { total, back, ends }))
     }
 
     /// 2 段目：この位置（前後の語とのつながり込み）での候補を、あなたの記録で並べ直す。
@@ -2624,6 +2775,33 @@ mod tests {
         let mut conn = vec![5i16];
         conn.extend(std::iter::repeat_n(0i16, 25));
         SystemDictionary::from_parts(id_def, &[words.join("\n")], conn).unwrap()
+    }
+
+    #[test]
+    fn viterbi_with_a_banned_span() {
+        // 区切り方の選び直しに使う、区切りを 1 つ使えなくした道
+        let sys = small_dict();
+        let conv = Converter::new(&sys, None, Params::default());
+        let mut sc = Scorer::new(&conv, None);
+        let r = "しゃしんをとった";
+        let chars: Vec<usize> = r.char_indices().map(|(b, _)| b).chain([r.len()]).collect();
+        let (nodes, starts) = conv.lattice(&mut sc, r, &chars, "<BOS>");
+        let spans = |p: &[usize]| p.iter().map(|&n| (nodes[n].start, nodes[n].end)).collect::<Vec<_>>();
+        let (best, c0, fwd) = conv.viterbi(&nodes, &starts, None, true, None, None).unwrap();
+        assert_eq!(spans(&best), [(0, 4), (4, 5), (5, 7), (7, 8)]);
+        assert_eq!(c0, 8500.0);
+        // とっ｜た を使えなければ、とった（コストの差 4500）
+        for from in [None, Some(&fwd)] {
+            let (alt, c1, _) = conv.viterbi(&nodes, &starts, None, true, Some((5, 7)), from).unwrap();
+            assert_eq!(spans(&alt), [(0, 4), (4, 5), (5, 8)]);
+            assert_eq!(c1, 13000.0);
+            // を を使えなければ、どの道もない
+            assert!(conv.viterbi(&nodes, &starts, None, true, Some((4, 5)), from).is_none());
+        }
+        // 頭の区切りを使えなくしても、途中の値を使ったときと同じ
+        let a = conv.viterbi(&nodes, &starts, None, true, Some((0, 4)), None).unwrap();
+        let b = conv.viterbi(&nodes, &starts, None, true, Some((0, 4)), Some(&fwd)).unwrap();
+        assert_eq!((a.0, a.1), (b.0, b.1));
     }
 
     /// 数と助数詞の試験用の辞書：いち（一・位置・人名の一）、ひき（匹・接尾語の引き）、の。

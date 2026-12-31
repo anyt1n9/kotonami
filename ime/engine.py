@@ -20,7 +20,8 @@
   - 次の語（基礎）    : 候補のあとに次の区切りの語が一般の文章で出やすいか（奥 場所 より 置く 場所、医師 を より 意思 を 伝える）
   - 文書内の繰り返し（cache）: いま書いている文書にもう出た語を上げる
 最後に：区切りごとの上位の候補の組み合わせから、文字の言語モデル（charlm.py）で文として自然なものを選び、
-  各区切りの 1 位にする（_choose_sentence。1 位から変えるほど引く。区切り方は変えない）。
+  各区切りの 1 位にする（_choose_sentence。1 位から変えるほど引く）。1 段目のいちばんの道の近くの別の区切り方でも
+  同じように選び、辞書のコストの差を引いて比べる（区切り方の選び直し。resel_alts）。
 
 区切り方まで学習で動かすと、辞書のコストは品詞ごとに基準が違う（助詞・接尾語はコスト 0 など）ため、
 1 回使っただけの短い語が区切り方ごと変えてしまう（試作の 1 回目で「配置」→「は位置」・「起動」→「黄同」）。
@@ -112,6 +113,14 @@ class Params:
     lm_user: float = 4.0       # 文全体の選び直し：区切りの 1 位があなたの記録にある書き方なら、変えるときにさらに引く分
     lm_cands: int = 5          # 文全体の選び直し：区切りごとに見る候補の数
     lm_beam: int = 12          # 文全体の選び直し：区切りを 1 つ進めるごとに残す組み合わせの数
+    # 区切り方の選び直し：1 段目のいちばんの道の区切りを 1 つずつ使えなくした別の道（別の区切り方）のうち、コストの差が
+    # resel_margin までのものを、差の小さい順に resel_alts 個見る。それぞれで候補を並べて文全体を選び、その値から
+    # コストの差 / temp × resel_w と、いちばんの文のあなたの記録にある書き方の区切りを失うごとに resel_user（話題の近さを掛ける）を
+    # 引いて、いちばんの区切り方の文と比べる（engine.rs の convert）。resel_alts が 0 なら選び直さない
+    resel_alts: int = 4
+    resel_margin: float = 3000.0
+    resel_w: float = 1.0
+    resel_user: float = 2.0
     # zenz（文全体の候補の上位に、小さな言語モデルで点をつける）は Rust 版とブラウザ版だけ（engine/src/zenz.rs）。
     # 同じ強さの JSON を読めるように名前だけ置く。Python の試作では使わない（Rust 版の --no-zenz と同じ結果になる）
     zenz_w: float = 2.0
@@ -935,6 +944,29 @@ def skeleton_avg(keyed: dict, raw: dict, p: dict) -> dict:
     return out
 
 
+@dataclass
+class _Lattice:
+    """1 段目の網（Converter._lattice）。節ごとの読み・左 ID・右 ID・コスト・始めの字・終わりの字と、字ごとにそこから始まる節。"""
+    rd: list
+    lid: list
+    lid_a: np.ndarray
+    rid_a: np.ndarray
+    cost_a: np.ndarray
+    begin: list
+    end: list
+    starts: list
+    lm: Optional[_SegLm]
+
+
+def put_first(segs: list, picks: list) -> None:
+    """区切りごとに、選んだ候補（番号 picks）を 1 位にする（engine.rs の put_first）。"""
+    for sg, j in zip(segs, picks):
+        if j > 0:
+            c = sg.candidates.pop(j)
+            sg.surface = c.surface
+            sg.candidates.insert(0, c)
+
+
 class Converter:
     def __init__(self, sysdict: SystemDictionary, user: Optional[UserModel] = None,
                  params: Optional[Params] = None, base: Optional[BaseModel] = None,
@@ -969,10 +1001,73 @@ class Converter:
         at_bos = prev == BOS
         prev, start, no_suf = split_prev(prev)
         sc.no_suf = no_suf and (start or self.params.comma_suf_noun)
-        path, rd, lid = self._segment(sc, reading, prev, start)
+        lat = self._lattice(sc, reading, prev)
+        path, cost = self._viterbi(lat, start)
         lm = self._active_lm()
         # 選び直すときは、見る数だけ候補を出しておき、あとで n_candidates に切る
         n_keep = max(n_candidates, self.params.lm_cands) if lm else n_candidates
+        segs = self._build(sc, path, lat.rd, lat.lid, prev, n_keep)
+        if lm:
+            p = self.params
+            eos = reading.endswith(('。', '！', '？', '!', '?'))
+            best = self._choose_sentence(lm, sc.known_tops(segs), segs, at_bos, eos)
+            pick = None   # 別の区切り方の区切り（選んだ候補を 1 位にしてある）
+            if p.resel_alts > 0 and best is not None:
+                paths = []
+                for nd in path:
+                    r = self._viterbi(lat, start, (lat.begin[nd], lat.end[nd]))
+                    if r is None:
+                        continue
+                    q, c = r
+                    key = [(lat.begin[x], lat.end[x]) for x in q]
+                    if c - cost <= p.resel_margin and all(k != key for _, _, k in paths):
+                        paths.append((q, c, key))
+                paths.sort(key=lambda t: t[1])
+                top = ''.join(sg.candidates[j].surface for sg, j in zip(segs, best[1]))
+                mine = self._known_spans(sc, segs, best[1])
+                bv = best[0]
+                for q, c, _ in paths[:p.resel_alts]:
+                    sg = self._build(sc, q, lat.rd, lat.lid, prev, n_keep)
+                    b = self._choose_sentence(lm, sc.known_tops(sg), sg, at_bos, eos)
+                    if b is None:
+                        continue
+                    t = ''.join(s.candidates[j].surface for s, j in zip(sg, b[1]))
+                    if t == top:
+                        continue
+                    theirs = {k for k, _ in self._known_spans(sc, sg, b[1])}
+                    lost = [g for k, g in mine if k not in theirs]
+                    lost = sum(lost) if sc.multi() else sc.gate() * len(lost)
+                    v = b[0] - p.resel_w * (c - cost) / p.temp - p.resel_user * lost
+                    if v > bv:
+                        bv = v
+                        put_first(sg, b[1])
+                        pick = sg
+            if pick is not None:
+                segs = pick
+            else:
+                put_first(segs, best[1] if best else [])
+            for sg in segs:
+                del sg.candidates[n_candidates:]
+        return segs
+
+    def _known_spans(self, sc: _Scorer, segs: list, picks: list) -> list:
+        """選んだ候補 picks のうち、あなたの記録にある書き方の区切り：((始めの字, 終わりの字, 表記), その記録の話題の近さ)。"""
+        out = []
+        at = 0
+        for sg, j in zip(segs, picks):
+            n = len(sg.reading)
+            sf = sg.candidates[j].surface
+            x = sc.surface_gate(sg.reading, sf)
+            if x is not None:
+                out.append(((at, at + n, sf), x[0]))
+            at += n
+        return out
+
+    def _build(self, sc: _Scorer, path: list, rd: list, lid: list, prev: str, n_keep: int) -> list[Segment]:
+        """区切り方 path で、区切りごとの候補を並べる（engine.rs の build）。"""
+        sc.set_local([])
+        sc.next = None
+        sc.next2 = None
         # 文脈があれば 2 回並べ直す。2 回目は、1 回目に選んだほかの区切りの語（熱帯魚を かんしょう する の 熱帯魚）も
         # 話題の手がかりにする（その区切り自身の語は入れない）
         # 次の語を見るときも 2 回（2 回目に、1 回目に選んだ次の区切りの語を見る）
@@ -1002,16 +1097,11 @@ class Converter:
                 first = [(sg.reading, sg.surface, sg.candidates[0].cls) for sg in segs]
                 keys = [word_key(sg.candidates[0].surface) if sg.candidates[0].cls in CONTENT_CLASSES else None
                         for sg in segs]
-        if lm:
-            eos = reading.endswith(('。', '！', '？', '!', '?'))
-            self._choose_sentence(lm, sc.known_tops(segs), segs, at_bos, eos)
-            for sg in segs:
-                del sg.candidates[n_candidates:]
         return segs
 
-    def _choose_sentence(self, lm: CharLm, known: list, segs: list, bos: bool, eos: bool) -> None:
+    def _choose_sentence(self, lm: CharLm, known: list, segs: list, bos: bool, eos: bool):
         """文全体の選び直し（engine.rs の choose_sentence と同じ）。区切りごとの上位の候補の組み合わせから、
-        文字の言語モデルで文全体を見ていちばん良いものを選び、選んだ候補を各区切りの 1 位にする。"""
+        文字の言語モデルで文全体を見ていちばん良いもの (値, 区切りごとに選んだ候補の番号) を返す（なければ None）。"""
         p = self.params
         hyps = [(0.0, [], [LM_BOS] if bos else [])]   # (値, 選んだ候補の番号, 直前の文字)
         for k, sg in enumerate(segs):
@@ -1031,19 +1121,12 @@ class Converter:
             x = v + p.lm_w * (lm.logp(hist, LM_EOS) * LN_10) if eos else v
             if best is None or x > best[0]:
                 best = (x, picks)
-        if best is None:
-            return
-        for sg, j in zip(segs, best[1]):
-            if j > 0:
-                c = sg.candidates.pop(j)
-                sg.surface = c.surface
-                sg.candidates.insert(0, c)
+        return best
 
-    def _segment(self, sc: _Scorer, reading: str, prev_word: str = BOS, start: bool = True):
-        """1 段目：辞書のコストで区切り方を決める（ビタビ法）。start：読みが文の頭から始まるか（split_prev）。"""
+    def _lattice(self, sc: _Scorer, reading: str, prev_word: str = BOS) -> _Lattice:
+        """1 段目の網：節（0 番は文頭）と、字ごとにそこから始まる節の番号（engine.rs の lattice）。"""
         n = len(reading)
-        conn = self._conn()
-        rd, sf, lid, rid, cost, end = [''], [prev_word], [0], [0], [0.0], [0]   # 0 番は文頭
+        rd, sf, lid, rid, cost, begin, end = [''], [prev_word], [0], [0], [0.0], [0], [0]   # 0 番は文頭
         starts: list[list[int]] = [[] for _ in range(n)]
         for i in range(n):
             has1 = False
@@ -1051,24 +1134,34 @@ class Converter:
                 r = reading[i:j]
                 for s_, l_, r_, c_ in sc.lattice_entries(r):
                     starts[i].append(len(rd))
-                    rd.append(r); sf.append(s_); lid.append(l_); rid.append(r_); cost.append(c_); end.append(j)
+                    rd.append(r); sf.append(s_); lid.append(l_); rid.append(r_); cost.append(c_)
+                    begin.append(i); end.append(j)
                     has1 = has1 or j == i + 1
             if not has1:  # 辞書にない 1 文字は、そのまま残す道を用意する
                 nid = self.sys.noun_id
                 starts[i].append(len(rd))
                 rd.append(reading[i]); sf.append(reading[i]); lid.append(nid); rid.append(nid); cost.append(10000.0)
-                end.append(i + 1)
-
+                begin.append(i); end.append(i + 1)
         lm = None
         if sc.base is not None and self.params.seg_base and sc.base.total > 0:
             lm = _SegLm(sc.base, sc.user, self.params, self.sys.cls, rd, sf, lid)
-        lid_a, rid_a, cost_a = np.array(lid), np.array(rid), np.array(cost)
-        total = np.full(len(rd), np.inf); total[0] = 0.0
-        back = np.zeros(len(rd), dtype=np.int64)
+        return _Lattice(rd, lid, np.array(lid), np.array(rid), np.array(cost), begin, end, starts, lm)
+
+    def _viterbi(self, lat: _Lattice, start: bool = True, ban: Optional[tuple] = None):
+        """1 段目：辞書のコストで区切り方を決める（ビタビ法。engine.rs の viterbi）。(節の番号の道, その道のコスト)。
+        start：読みが文の頭から始まるか（split_prev）。ban：使わない区切り（始めの字, 終わりの字）。その区切りの節を
+        どれも使わない道のうちでいちばん良いもの（どの道もなければ None）。"""
+        conn = self._conn()
+        n = len(lat.starts)
+        lid, lid_a, rid_a, cost_a, lm = lat.lid, lat.lid_a, lat.rid_a, lat.cost_a, lat.lm
+        total = np.full(len(lat.rd), np.inf); total[0] = 0.0
+        back = np.zeros(len(lat.rd), dtype=np.int64)
         ends: list[list[int]] = [[] for _ in range(n + 1)]
         ends[0] = [0]
         for i in range(n):
-            prev, cur = ends[i], starts[i]
+            prev, cur = ends[i], lat.starts[i]
+            if ban is not None and ban[0] == i:
+                cur = [c for c in cur if lat.end[c] != ban[1]]
             if not prev or not cur:
                 continue
             pa, ca = np.array(prev), np.array(cur)
@@ -1088,15 +1181,20 @@ class Converter:
                         total[c] += self.params.seg_start
             back[ca] = pa[bi]
             for c in cur:
-                ends[end[c]].append(c)
+                ends[lat.end[c]].append(c)
+        if not ends[n]:
+            return None
         last = np.array(ends[n])
-        node = int(last[int((total[last] + conn[rid_a[last], 0]).argmin())])
+        v = total[last] + conn[rid_a[last], 0]
+        k = int(v.argmin())
+        node = int(last[k])
+        best = float(v[k])
         path = []
         while node != 0:
             path.append(node)
             node = int(back[node])
         path.reverse()
-        return path, rd, lid
+        return path, best
 
     def _candidates(self, sc: _Scorer, r: str, prev_rid: int, prev_surface: str, prev2: str,
                     next_lid: int) -> list[Candidate]:
