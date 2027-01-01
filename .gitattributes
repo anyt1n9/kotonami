@@ -1,0 +1,2 @@
+# Windows の Git（core.autocrlf=true）で取ってきても、bash のスクリプトは LF のまま（CRLF だと Git Bash・WSL で動かない）
+*.sh text eol=lf

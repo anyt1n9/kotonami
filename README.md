@@ -35,6 +35,7 @@
 | `web/src/lib.rs` | ブラウザ版のエンジンの口（WebAssembly。ページから JSON の命令で使う。形態素解析なし） |
 | `web/www/` | ブラウザ版のページ（`index.html`・`app.js`） |
 | `scripts/build_web.sh` | ブラウザ版を `web/dist/` に組み立てる（エンジン・ページ・辞書と基礎の記録と文字の言語モデルと zenz の zip・ライセンスの表示） |
+| `scripts/check_windows.ps1` | Windows で組み立てる道具（Rust・MSVC・Windows SDK・Git Bash など）がそろっているかを調べる。読むだけで、何も入れず設定も変えない（`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_windows.ps1`） |
 
 ## 動かし方（Rust 版）
 
